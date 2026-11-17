@@ -1,4 +1,4 @@
-import { db, state } from './state.js?v=20261008a';
+import { db, state } from './state.js?v=20261117a';
 import { _ } from './utils.js';
 
 // LocalStorage Key

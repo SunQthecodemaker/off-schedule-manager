@@ -1,12 +1,12 @@
-import { state, db, isVisibleIn, getEmployeeStatus, isAlbaEmployee, isTestEmployee, sortByDeptOrder } from './state.js?v=20261008a';
+import { state, db, isVisibleIn, getEmployeeStatus, isAlbaEmployee, isTestEmployee, sortByDeptOrder } from './state.js?v=20261117a';
 import { _, _all, show, hide } from './utils.js';
 // AppSheet 연동 기능 복구
 // 버전 고정: @latest 는 향후 빌드 변경(swap 자동 마운트 제거 등) 위험 → 1.15.7 고정.
 // 1.15.7 complete 빌드는 모듈 로드 시 Swap·MultiDrag 플러그인을 자동 마운트함 (swap:true 동작).
 import Sortable from 'https://cdn.jsdelivr.net/npm/sortablejs@1.15.7/modular/sortable.complete.esm.js';
-import { registerManualLeave } from './management.js?v=20261008a';
-import { getKoreanHolidaysOfMonth, hasHolidayData, findKoreanHoliday } from './holidays-kr.js?v=20261008a';
-import { syncToAppSheet, importFromAppSheet, getScriptUrl, setScriptUrl } from './appsheet-client.js?v=20261008a';
+import { registerManualLeave } from './management.js?v=20261117a';
+import { getKoreanHolidaysOfMonth, hasHolidayData, findKoreanHoliday } from './holidays-kr.js?v=20261117a';
+import { syncToAppSheet, importFromAppSheet, getScriptUrl, setScriptUrl } from './appsheet-client.js?v=20261117a';
 
 let unsavedChanges = new Map();
 let unsavedHolidayChanges = { toAdd: new Set(), toRemove: new Set() };
@@ -1908,17 +1908,18 @@ function getWorkingEmployeesOnDate(dateStr) {
     return workingEmps;
 }
 
+/**
+ * 스케줄 그리드에서 빠지는 직원 ID 집합.
+ * 기본 = 활성 직원 전원 표시 (grid_principles 1단계 "활성 직원은 무조건 그리드에 위치").
+ * 빠지는 경우는 isGridEmployee=false (직원관리 "표시" 해제 / 휴직 / 퇴사 / 테스트 토글 OFF) 뿐.
+ * 배치 패널 명단에 없다는 이유로는 빼지 않는다 — 신입은 basePositions 가 빈자리에 자동 배정.
+ * (2026-11-17 변경. 옛 동작: 배치 명단에 없는 정규 직원은 제외 → 신입이 스케줄에 안 뜸)
+ */
 function getExcludedEmployeeIds() {
     const excludedIds = new Set();
-    const savedLayout = state.schedule.teamLayout?.data?.[0];
-    if (savedLayout && savedLayout.members && savedLayout.members.length > 0) {
-        state.management.employees.forEach(emp => {
-            const isTemp = emp.is_temp || (emp.email && emp.email.startsWith('temp-'));
-            if (!isTemp && !savedLayout.members.includes(emp.id)) {
-                excludedIds.add(emp.id);
-            }
-        });
-    }
+    (state.management.employees || []).forEach(emp => {
+        if (!isGridEmployee(emp)) excludedIds.add(emp.id);
+    });
     return excludedIds;
 }
 
@@ -1984,10 +1985,13 @@ function getEmployeeBasePositions() {
     }
 
     // layout에 없는 활성 직원 → 빈 자리에 순차 배정
+    // 정규 직원(신입 등) 먼저, 알바는 뒤로 — 배치 패널 자동 배치(renderScheduleSidebar)와 같은 빈자리를 고르기 위함
     const usedPositions = new Set(posMap.values());
-    const activeIds = (state.management.employees || [])
-        .filter(e => isGridEmployee(e))
-        .map(e => e.id);
+    const gridEmps = (state.management.employees || []).filter(e => isGridEmployee(e));
+    const activeIds = [
+        ...gridEmps.filter(e => !isAlbaEmployee(e)),
+        ...gridEmps.filter(e => isAlbaEmployee(e)),
+    ].map(e => e.id);
     activeIds.forEach(id => {
         if (!posMap.has(id)) {
             let pos = 0;
@@ -2010,7 +2014,7 @@ function getEmployeeBasePositions() {
 function getEffectiveOccupancy(dateStr) {
     const occ = new Map();
     const basePositions = getEmployeeBasePositions();
-    const excludedIds = getExcludedEmployeeIds(); // 렌더와 동일 기준 — 레이아웃 미등록 직원
+    const excludedIds = getExcludedEmployeeIds(); // 렌더와 동일 기준 — 그리드 비노출 직원
     const recMap = new Map();
     state.schedule.schedules.forEach(s => {
         if (s.date !== dateStr || s.employee_id <= 0) return;
@@ -2891,7 +2895,8 @@ async function loadAndRenderScheduleData(date) {
         const isPositional = employeeOrder.length === GRID_SIZE;
         if (isPositional) {
             // positional: 0(빈자리)·음수(레거시 스페이서) 그대로 유지 — 위치 보존이 핵심.
-            // 신규 활성 직원은 자동 push 하지 않음 (renderScheduleSidebar 가 unplaced 패널로 분기).
+            // 신규 활성 직원은 여기서 push 하지 않음 — 달력은 getEmployeeBasePositions, 배치 패널은
+            // renderScheduleSidebar 가 각각 첫 빈자리에 자동 배치(같은 규칙). [배치 저장] 시 명단에 확정.
             // 단, 레거시 -1 스페이서가 섞여 있을 수 있어 0 으로 정규화.
             employeeOrder = employeeOrder.map(id => (typeof id === 'number' && id > 0) ? id : 0);
         } else if (employeeOrder.length > 0) {
@@ -3300,11 +3305,14 @@ async function renderScheduleSidebar() {
             });
         }
 
-        // 저장된 배치에 없는 신규 직원 → 미배치 영역으로
+        // 저장된 배치에 없는 신규 직원 → 첫 빈자리에 자동 배치
+        // (달력의 getEmployeeBasePositions 와 동일 규칙 → 배치 패널과 달력 위치 일치. 저장 시 그대로 확정)
+        //  알바는 제외 — 레코드 있을 때만 등장하는 부재 모델(grid_principles 11단계)이라 배치판 자리를 잡지 않음.
         activeRegular.forEach(emp => {
-            if (!savedLayout.members.includes(emp.id)) {
-                unplacedEmployees.push(emp);
-            }
+            if (savedLayout.members.includes(emp.id) || isAlbaEmployee(emp)) return;
+            const emptyPos = gridSlots.findIndex(s => s === null);
+            if (emptyPos >= 0) gridSlots[emptyPos] = emp;
+            else unplacedEmployees.push(emp);
         });
     } else {
         // 저장된 배치 없으면 DEFAULT_TEAM_MEMBERS 순서 사용
