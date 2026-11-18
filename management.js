@@ -1,8 +1,8 @@
-import { state, db, isVisibleIn } from './state.js?v=20261117a';
+import { state, db, isVisibleIn } from './state.js?v=20261118a';
 import { _, _all, show, hide } from './utils.js';
-import { getLeaveDetails, isLeaveInPeriod, getPartTimeHolidayLeaveDates } from './leave-utils.js?v=20261117a';
-import { stageChange, isStagingMode, shouldStage, notifyStaged, approvePendingChange, rejectPendingChange } from './staging.js?v=20261117a';
-import { DEFAULT_MANAGER_PERMS } from './employee-portal-final.js?v=20261117a';
+import { getLeaveDetails, isLeaveInPeriod, getPartTimeHolidayLeaveDates } from './leave-utils.js?v=20261118a';
+import { stageChange, isStagingMode, shouldStage, notifyStaged, approvePendingChange, rejectPendingChange } from './staging.js?v=20261118a';
+import { DEFAULT_MANAGER_PERMS } from './employee-portal-final.js?v=20261118a';
 
 // =========================================================================================
 // 전역 이벤트 핸들러 할당
@@ -2407,6 +2407,17 @@ export function getLeaveManagementHTML() {
     `;
 }
 
+// 주기 내 사용 일수 — 연차 현황 그리드와 같은 규칙:
+// [TARGET_PERIOD] 강제 귀속 태그 반영(isLeaveInPeriod) + 반차 0.5일 합산
+function countUsedLeaveDays(leaveRequests, empId, pStart, pEnd) {
+    return (leaveRequests || [])
+        .filter(r => r.employee_id === empId && r.status === 'approved')
+        .reduce((sum, r) => {
+            const w = (r.leave_type === 'am_half' || r.leave_type === 'pm_half') ? 0.5 : 1;
+            return sum + (r.dates || []).filter(d => isLeaveInPeriod(r, d, pStart, pEnd)).length * w;
+        }, 0);
+}
+
 function renderLeaveMgmtRow(emp) {
     const { leaveRequests } = state.management;
     const offset = leaveMgmtOffsets[emp.id] || 0;
@@ -2427,15 +2438,7 @@ function renderLeaveMgmtRow(emp) {
     const finalLeaves = leaveData.legal + periodAdj.adjustment + periodAdj.carried;
 
     // 사용량
-    const used = leaveRequests
-        .filter(r => r.employee_id === emp.id && r.status === 'approved')
-        .reduce((sum, r) => {
-            const validDates = (r.dates || []).filter(dateStr => {
-                const d = dayjs(dateStr);
-                return (d.isSame(pStart, 'day') || d.isAfter(pStart, 'day')) && (d.isSame(pEnd, 'day') || d.isBefore(pEnd, 'day'));
-            });
-            return sum + validDates.length;
-        }, 0);
+    const used = countUsedLeaveDays(leaveRequests, emp.id, pStart, pEnd);
 
     // 다음 주기로 이월해 나간 일수는 잔여에서 제외 (그리드 '이월 소진'과 일관, 중복 표기 방지)
     const nextPeriodKey = pEnd.add(1, 'day').format('YYYY-MM-DD');
@@ -2491,14 +2494,7 @@ window.openSettlementModal = function (empId) {
     const pEnd = dayjs(leaveData.periodEnd);
 
     // 현재 사용량 계산
-    const currentUsed = state.management.leaveRequests
-        .filter(r => r.employee_id === emp.id && r.status === 'approved')
-        .reduce((sum, r) => {
-            const validDates = (r.dates || []).filter(dateStr => {
-                return isLeaveInPeriod(r, dateStr, pStart, pEnd);
-            });
-            return sum + validDates.length;
-        }, 0);
+    const currentUsed = countUsedLeaveDays(state.management.leaveRequests, emp.id, pStart, pEnd);
 
     const currentRemaining = leaveData.final - currentUsed;
 
@@ -2514,14 +2510,7 @@ window.openSettlementModal = function (empId) {
     const prevPEnd = dayjs(prevLeaveData.periodEnd);
 
     // 직전 주기 사용량 계산
-    const prevUsed = state.management.leaveRequests
-        .filter(r => r.employee_id === emp.id && r.status === 'approved')
-        .reduce((sum, r) => {
-            const validDates = (r.dates || []).filter(dateStr => {
-                return isLeaveInPeriod(r, dateStr, prevPStart, prevPEnd);
-            });
-            return sum + validDates.length;
-        }, 0);
+    const prevUsed = countUsedLeaveDays(state.management.leaveRequests, emp.id, prevPStart, prevPEnd);
 
     // 직전 주기 잔여량 (이월 대상)
     let potentialCarryOver = prevLeaveData.final - prevUsed;
