@@ -5,8 +5,8 @@
 // 수정·생성·삭제하면 즉시 DB 반영 대신 pending_changes 테이블에 임시저장된다.
 // 관리자가 [전체 승인] 또는 [개별 승인] 누르면 applyChange 가 실제 테이블에 반영.
 // =========================================================================================
-import { state, db } from './state.js?v=20261118a';
-import { dataUrlToBlob } from './welfare.js?v=20261118a';
+import { state, db } from './state.js?v=20261126a';
+import { dataUrlToBlob } from './welfare.js?v=20261126a';
 
 // ---------- 매니저 측: 임시저장 ----------
 
@@ -329,9 +329,10 @@ async function applyLeaveApproval(action, id, payload, reviewerId) {
 // 연차 삭제 공통: 이 연차를 가리키는 결재 서류(document_requests.leave_request_id)가 있으면
 // 외래키 제약(document_requests_leave_request_id_fkey)에 걸리므로 먼저 연결을 끊고(실패하면 서류를 삭제) 지운다.
 export async function deleteLeaveRequestSafe(id) {
-    const { error: unlinkErr } = await db.from('document_requests')
-        .update({ leave_request_id: null }).eq('leave_request_id', id);
-    if (unlinkErr) {
+    await db.from('document_requests').update({ leave_request_id: null }).eq('leave_request_id', id);
+    // 정책(RLS)으로 update 가 0행이어도 오류가 안 나므로, 아직 남은 연결이 있으면 그 서류를 삭제한다.
+    const { data: left } = await db.from('document_requests').select('id').eq('leave_request_id', id);
+    if (left && left.length > 0) {
         const { error: delDocErr } = await db.from('document_requests').delete().eq('leave_request_id', id);
         if (delDocErr) return { error: delDocErr };
     }

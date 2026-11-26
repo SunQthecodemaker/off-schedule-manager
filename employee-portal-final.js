@@ -1,12 +1,12 @@
-import { state, db } from './state.js?v=20261118a';
+import { state, db } from './state.js?v=20261126a';
 import { _, show, hide, resizeGivenCanvas } from './utils.js';
-import { getLeaveDetails, isLeaveInPeriod } from './leave-utils.js?v=20261118a';
-import { renderScheduleManagement, computeDayGridSlots, hydrateScheduleRow } from './schedule.js?v=20261118a';
-import { getLeaveListHTML, getLeaveStatusHTML, getManagementHTML, getDepartmentManagementHTML, getLeaveManagementHTML, addLeaveStatusEventListeners } from './management.js?v=20261118a';
-import { renderDocumentReviewTab, renderTemplatesManagement } from './documents.js?v=20261118a';
-import { renderMyWelfareSection } from './employee-welfare.js?v=20261118a';
-import { renderMyBoardSection } from './welfare-board.js?v=20261118a';
-import { renderMyOvertimeSection } from './overtime.js?v=20261118a';
+import { getLeaveDetails, isLeaveInPeriod } from './leave-utils.js?v=20261126a';
+import { renderScheduleManagement, computeDayGridSlots, hydrateScheduleRow } from './schedule.js?v=20261126a';
+import { getLeaveListHTML, getLeaveStatusHTML, getManagementHTML, getDepartmentManagementHTML, getLeaveManagementHTML, addLeaveStatusEventListeners } from './management.js?v=20261126a';
+import { renderDocumentReviewTab, renderTemplatesManagement } from './documents.js?v=20261126a';
+import { renderMyWelfareSection } from './employee-welfare.js?v=20261126a';
+import { renderMyBoardSection } from './welfare-board.js?v=20261126a';
+import { renderMyOvertimeSection } from './overtime.js?v=20261126a';
 
 // =========================================================================================
 // 매니저 권한 시스템 (employees.manager_permissions jsonb)
