@@ -326,6 +326,18 @@ async function applyLeaveApproval(action, id, payload, reviewerId) {
     return { ok: false, error: `unknown decision: ${decision}` };
 }
 
+// 연차 삭제 공통: 이 연차를 가리키는 결재 서류(document_requests.leave_request_id)가 있으면
+// 외래키 제약(document_requests_leave_request_id_fkey)에 걸리므로 먼저 연결을 끊고(실패하면 서류를 삭제) 지운다.
+export async function deleteLeaveRequestSafe(id) {
+    const { error: unlinkErr } = await db.from('document_requests')
+        .update({ leave_request_id: null }).eq('leave_request_id', id);
+    if (unlinkErr) {
+        const { error: delDocErr } = await db.from('document_requests').delete().eq('leave_request_id', id);
+        if (delDocErr) return { error: delDocErr };
+    }
+    return await db.from('leave_requests').delete().eq('id', id);
+}
+
 // 매니저의 단일 연차 신청 CRUD (우클릭 삭제·취소·수동등록 등 leave_approval 외 경로).
 // payload 구조에 따라 적절히 처리.
 async function applyLeaveRequest(action, id, payload) {
@@ -357,7 +369,7 @@ async function applyLeaveRequest(action, id, payload) {
         const isAuto = (row?.reason || '').includes('[자동] 공휴일 유급 연차');
         const { error } = isAuto
             ? await db.from('leave_requests').update({ status: 'cancelled' }).eq('id', id)
-            : await db.from('leave_requests').delete().eq('id', id);
+            : await deleteLeaveRequestSafe(id);
         return error ? { ok: false, error: error.message } : { ok: true };
     }
     return { ok: false, error: 'unknown action' };

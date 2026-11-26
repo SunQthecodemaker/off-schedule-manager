@@ -1,7 +1,7 @@
 import { state, db, isVisibleIn } from './state.js?v=20261118a';
 import { _, _all, show, hide } from './utils.js';
 import { getLeaveDetails, isLeaveInPeriod, getPartTimeHolidayLeaveDates } from './leave-utils.js?v=20261118a';
-import { stageChange, isStagingMode, shouldStage, notifyStaged, approvePendingChange, rejectPendingChange } from './staging.js?v=20261118a';
+import { deleteLeaveRequestSafe, stageChange, isStagingMode, shouldStage, notifyStaged, approvePendingChange, rejectPendingChange } from './staging.js?v=20261118a';
 import { DEFAULT_MANAGER_PERMS } from './employee-portal-final.js?v=20261118a';
 
 // =========================================================================================
@@ -3649,7 +3649,7 @@ async function handleLeaveBoxClick(e) {
                 const isAuto = (request.reason || '').includes(AUTO_HOLIDAY_LEAVE_TAG);
                 const { error } = isAuto
                     ? await db.from('leave_requests').update({ status: 'cancelled' }).eq('id', requestId)
-                    : await db.from('leave_requests').delete().eq('id', requestId);
+                    : await deleteLeaveRequestSafe(requestId);
                 if (error) throw error;
                 alert('삭제되었습니다.');
                 await window.loadAndRenderManagement();
@@ -3812,7 +3812,7 @@ export async function cancelManualLeave(employeeId, date) {
         if (!confirm(`${empName}님의 ${date} 연차(관리자 등록)를 삭제하시겠습니까?\n(기록이 완전히 삭제됩니다)`)) return;
 
         try {
-            const { error } = await db.from('leave_requests').delete().eq('id', targetLeave.id);
+            const { error } = await deleteLeaveRequestSafe(targetLeave.id);
             if (error) throw error;
 
             // 스케줄 상태 복구 (휴무 -> 근무) 로직은 필요하다면 추가. 
