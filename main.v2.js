@@ -1,13 +1,13 @@
-import { state, db } from './state.js?v=20261207b';
+import { state, db } from './state.js?v=20261207c';
 import { _, _all, show, hide } from './utils.js';
-import { renderScheduleManagement } from './schedule.js?v=20261207b';
-import { assignManagementEventHandlers, getManagementHTML, getDepartmentManagementHTML, getLeaveListHTML, getLeaveManagementHTML, handleBulkRegister, getLeaveStatusHTML, addLeaveStatusEventListeners, formatLeaveChange, reconcileHolidayLeaves } from './management.js?v=20261207b';
-import { renderDocumentReviewTab, renderTemplatesManagement } from './documents.js?v=20261207b';
-import { renderEmployeePortal, getManagerPerm } from './employee-portal-final.js?v=20261207b';
-import { renderMobileAdminPortal } from './mobile-admin.js?v=20261207b';
-import { loadPendingChanges, approvePendingChange, rejectPendingChange, approveAllPending, rejectAllPending } from './staging.js?v=20261207b';
-import { renderWelfareTab } from './welfare-ui.js?v=20261207b';
-import { renderOvertimeTab } from './overtime.js?v=20261207b';
+import { renderScheduleManagement } from './schedule.js?v=20261207c';
+import { assignManagementEventHandlers, getManagementHTML, getDepartmentManagementHTML, getLeaveListHTML, getLeaveManagementHTML, handleBulkRegister, getLeaveStatusHTML, addLeaveStatusEventListeners, formatLeaveChange, reconcileHolidayLeaves } from './management.js?v=20261207c';
+import { renderDocumentReviewTab, renderTemplatesManagement } from './documents.js?v=20261207c';
+import { renderEmployeePortal, getManagerPerm } from './employee-portal-final.js?v=20261207c';
+import { renderMobileAdminPortal } from './mobile-admin.js?v=20261207c';
+import { loadPendingChanges, approvePendingChange, rejectPendingChange, approveAllPending, rejectAllPending } from './staging.js?v=20261207c';
+import { renderWelfareTab } from './welfare-ui.js?v=20261207c';
+import { renderOvertimeTab } from './overtime.js?v=20261207c';
 
 // Safely initialize dayjs plugins
 if (window.dayjs_plugin_isSameOrAfter) {
@@ -264,7 +264,7 @@ function renderTabPending() {
 const LEAVE_ENTITY_TYPES = ['leave_approval', 'leave_request', 'leave_cancel'];
 const WELFARE_ENTITY_TYPES = ['welfare_record', 'welfare_fulfillment'];
 // 제목에 올린 매니저 대신 해당 직원 이름을 먼저 보여 줄 종류
-const SUBJECT_FIRST_TYPES = [...LEAVE_ENTITY_TYPES, ...WELFARE_ENTITY_TYPES];
+const SUBJECT_FIRST_TYPES = [...LEAVE_ENTITY_TYPES, ...WELFARE_ENTITY_TYPES, 'overtime_approval'];
 // 복지 대기건의 복지 기록: 신규 등록은 payload 자체, 그 외는 미리 읽어 둔 기록.
 function pendingWelfareRecord(it) {
     const p = it.payload || {};

@@ -4,13 +4,14 @@
 // 사진은 docs 버킷(비공개) → 표시는 signed URL. 이행체크 첨부와 동일 패턴.
 // 삭제는 소프트 삭제(deleted_at) — 직원이 올린 원본 데이터라 실수 삭제도 복원 가능해야 한다.
 // 관리자가 휴지통에서 확인 후 "영구 삭제"해야만 완전히 사라진다 (purgeWelfarePost).
-import { state, db, isTestEmployee } from './state.js?v=20261207b';
+import { state, db, isTestEmployee } from './state.js?v=20261207c';
 import {
     loadWelfarePosts, loadDeletedWelfarePosts, createWelfarePost, updateWelfarePost,
     deleteWelfarePost, restoreWelfarePost, purgeWelfarePost,
     uploadPostPhoto, removeDocsFile, compressImage, currentYearMonth,
     loadFulfillmentForRecords, loadAllPendingFulfillment, upsertFulfillment,
-} from './welfare.js?v=20261207b';
+    loadAllRecords, loadConfig, computeRemaining,
+} from './welfare.js?v=20261207c';
 
 // 작성 가능한 월 목록 — 지난 11개월 ~ 다음 달 (8월에 7월분·9월분 모두 입력 가능).
 // 기본 선택은 항상 이번 달.
@@ -418,6 +419,7 @@ export async function renderBoardAdminSection(pane) {
             <button id="wba-reload" data-keep-enabled class="px-3 py-2 bg-gray-200 rounded text-sm">새로고침</button>
             <div id="wba-summary" class="text-sm text-gray-600 ml-auto"></div>
         </div>
+        <div id="wba-targets"></div>
         <div id="wba-list"><div class="text-center text-gray-500 py-8">불러오는 중...</div></div>`;
 
     const $ = sel => pane.querySelector(sel);
@@ -450,6 +452,24 @@ export async function renderBoardAdminSection(pane) {
 
         const filtered = f.empId ? posts.filter(p => String(p.employee_id) === String(f.empId)) : posts;
 
+        // 이행월 배정 — 대상 진료 건들의 전체 달 committed/pending 을 한 번에 불러와 카드별로 조회.
+        // (year_month 필터 없이 전부 불러오므로, 관리자가 배정 월을 바꿔도 재조회 없이 즉시 배지 갱신 가능)
+        let fulfillCommitted = {}, fulfillPending = {};
+        if (!isTrash) {
+            try {
+                if (!(state.welfare?.records || []).length) state.welfare.records = await loadAllRecords();
+                if (!state.welfare.config) state.welfare.config = await loadConfig();
+            } catch (e) { console.warn('[board] 복지 기록 로드 실패:', e.message); }
+            const recordIds = (state.welfare?.records || []).filter(r => r.status === 'Active').map(r => r.id);
+            if (recordIds.length) {
+                [fulfillCommitted, fulfillPending] = await Promise.all([
+                    loadFulfillmentForRecords(recordIds),
+                    loadAllPendingFulfillment(),
+                ]);
+            }
+        }
+        renderTargets(isTrash ? null : posts, fulfillCommitted, fulfillPending);
+
         $('#wba-summary').textContent = isTrash
             ? `휴지통 ${filtered.length}건`
             : `${filtered.length}건 · 참여 직원 ${new Set(filtered.map(p => p.employee_id)).size}명`;
@@ -461,19 +481,6 @@ export async function renderBoardAdminSection(pane) {
 
         const urlMap = await signedUrlMap(filtered.flatMap(p => p.photos || []));
         const canDelete = state.userRole === 'admin';
-
-        // 이행월 배정 — 대상 진료 건들의 전체 달 committed/pending 을 한 번에 불러와 카드별로 조회.
-        // (year_month 필터 없이 전부 불러오므로, 관리자가 배정 월을 바꿔도 재조회 없이 즉시 배지 갱신 가능)
-        let fulfillCommitted = {}, fulfillPending = {};
-        if (!isTrash) {
-            const recordIds = (state.welfare?.records || []).filter(r => r.status === 'Active').map(r => r.id);
-            if (recordIds.length) {
-                [fulfillCommitted, fulfillPending] = await Promise.all([
-                    loadFulfillmentForRecords(recordIds),
-                    loadAllPendingFulfillment(),
-                ]);
-            }
-        }
 
         listHost.innerHTML = `<div class="grid grid-cols-1 lg:grid-cols-2 gap-3">${filtered.map(p => {
             const st = isTrash ? null : fulfillStatusFor(p.employee_id, p.year_month, fulfillCommitted, fulfillPending);
@@ -570,6 +577,62 @@ export async function renderBoardAdminSection(pane) {
                 };
             });
         }
+    }
+
+    // 미션 대상자 현황 — 그 달에 미션이 필요한 직원 전원을 보여 주고, 한 사람(초록)과 아직 안 한 사람(빨강)을 배경색으로 구분.
+    //  · 대상 = 그 달까지 시작된 활성 진료 건이 있고 아직 완납 전인 직원 (이행체크 탭과 같은 규칙)
+    //  · 한 사람 = 그 달 미션 글을 올렸거나, 그 달 이행이 인정된 직원
+    //  · 월 필터가 "전체 월" 이면 이번 달 기준
+    function renderTargets(posts, committed, pending) {
+        const host = $('#wba-targets');
+        if (!posts) { host.innerHTML = ''; return; }
+        const ym = f.ym || currentYearMonth();
+        const cfg = state.welfare?.config;
+        const byRec = {};
+        Object.values(committed).forEach(row => { (byRec[row.record_id] ??= []).push(row); });
+        const targets = new Map();
+        (state.welfare?.records || []).forEach(r => {
+            if (r.status !== 'Active' || !r.employee) return;
+            if (!adminShowsTest() && isTestEmployee(r.employee)) return;
+            if (dayjs(r.start_date).startOf('month').format('YYYY-MM') > ym) return;
+            if (cfg && computeRemaining(r, byRec[r.id] || [], cfg).remaining <= 0) return;   // 완납 건은 미션 불필요
+            targets.set(r.employee_id, r.employee.name || '?');
+        });
+        if (!targets.size) {
+            host.innerHTML = `<div class="border rounded p-3 mb-3 bg-white text-sm text-gray-500">${monthLabel(ym)} 미션 대상자가 없습니다.</div>`;
+            return;
+        }
+        const postCnt = {};
+        posts.forEach(p => { if (p.year_month === ym) postCnt[p.employee_id] = (postCnt[p.employee_id] || 0) + 1; });
+        const rows = [...targets].map(([id, name]) => {
+            const st = fulfillStatusFor(id, ym, committed, pending);
+            const approved = st.label === '이행 인정됨';
+            const cnt = postCnt[id] || 0;
+            return { id, name, cnt, approved, waiting: st.label === '승인 대기', done: cnt > 0 || approved };
+        }).sort((a, b) => (a.done - b.done) || a.name.localeCompare(b.name, 'ko'));
+        const doneCnt = rows.filter(r => r.done).length;
+        host.innerHTML = `
+            <div class="border rounded p-3 mb-3 bg-white">
+                <div class="flex items-center gap-3 flex-wrap mb-2">
+                    <span class="font-bold text-sm">👥 ${monthLabel(ym)} 미션 대상자 ${rows.length}명</span>
+                    <span class="text-xs flex items-center gap-1"><span class="inline-block w-3 h-3 rounded-sm bg-green-200 border border-green-400"></span>미션 함 ${doneCnt}명</span>
+                    <span class="text-xs flex items-center gap-1"><span class="inline-block w-3 h-3 rounded-sm bg-red-200 border border-red-400"></span>아직 안 함 ${rows.length - doneCnt}명</span>
+                    ${f.ym ? '' : '<span class="text-xs text-gray-400">※ 월을 고르면 그 달 기준으로 바뀝니다</span>'}
+                </div>
+                <div class="flex gap-2 flex-wrap">
+                    ${rows.map(r => `
+                        <button data-keep-enabled data-emp="${r.id}" ${r.cnt ? '' : 'disabled'} title="${r.cnt ? '누르면 이 직원 글만 보기 (다시 누르면 해제)' : '이 달에 올린 글이 없습니다'}"
+                            class="wba-target px-3 py-1.5 rounded border text-sm ${r.done ? 'bg-green-100 border-green-400 text-green-900' : 'bg-red-100 border-red-400 text-red-900'} ${String(f.empId) === String(r.id) ? 'ring-2 ring-blue-500' : ''}">
+                            <b>${esc(r.name)}</b>
+                            <span class="text-xs ml-1">${r.done
+                                ? [r.cnt ? `글 ${r.cnt}건` : '', r.approved ? '✓ 인정' : (r.waiting ? '승인 대기' : '')].filter(Boolean).join(' · ')
+                                : '미등록'}</span>
+                        </button>`).join('')}
+                </div>
+            </div>`;
+        host.querySelectorAll('.wba-target:not([disabled])').forEach(b => {
+            b.onclick = () => { f.empId = String(f.empId) === b.dataset.emp ? '' : b.dataset.emp; load(); };
+        });
     }
 
     $('#wba-tab-active').addEventListener('click', () => { f.view = 'active'; f.empId = ''; renderBoardAdminSection(pane); });
