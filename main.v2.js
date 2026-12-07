@@ -1,13 +1,13 @@
-import { state, db } from './state.js?v=20261207a';
+import { state, db } from './state.js?v=20261207b';
 import { _, _all, show, hide } from './utils.js';
-import { renderScheduleManagement } from './schedule.js?v=20261207a';
-import { assignManagementEventHandlers, getManagementHTML, getDepartmentManagementHTML, getLeaveListHTML, getLeaveManagementHTML, handleBulkRegister, getLeaveStatusHTML, addLeaveStatusEventListeners, formatLeaveChange, reconcileHolidayLeaves } from './management.js?v=20261207a';
-import { renderDocumentReviewTab, renderTemplatesManagement } from './documents.js?v=20261207a';
-import { renderEmployeePortal, getManagerPerm } from './employee-portal-final.js?v=20261207a';
-import { renderMobileAdminPortal } from './mobile-admin.js?v=20261207a';
-import { loadPendingChanges, approvePendingChange, rejectPendingChange, approveAllPending, rejectAllPending } from './staging.js?v=20261207a';
-import { renderWelfareTab } from './welfare-ui.js?v=20261207a';
-import { renderOvertimeTab } from './overtime.js?v=20261207a';
+import { renderScheduleManagement } from './schedule.js?v=20261207b';
+import { assignManagementEventHandlers, getManagementHTML, getDepartmentManagementHTML, getLeaveListHTML, getLeaveManagementHTML, handleBulkRegister, getLeaveStatusHTML, addLeaveStatusEventListeners, formatLeaveChange, reconcileHolidayLeaves } from './management.js?v=20261207b';
+import { renderDocumentReviewTab, renderTemplatesManagement } from './documents.js?v=20261207b';
+import { renderEmployeePortal, getManagerPerm } from './employee-portal-final.js?v=20261207b';
+import { renderMobileAdminPortal } from './mobile-admin.js?v=20261207b';
+import { loadPendingChanges, approvePendingChange, rejectPendingChange, approveAllPending, rejectAllPending } from './staging.js?v=20261207b';
+import { renderWelfareTab } from './welfare-ui.js?v=20261207b';
+import { renderOvertimeTab } from './overtime.js?v=20261207b';
 
 // Safely initialize dayjs plugins
 if (window.dayjs_plugin_isSameOrAfter) {
@@ -54,8 +54,25 @@ const TAB_SUMMARY_LABEL = {
 };
 
 let _pendingCache = [];
+// 복지 대기건이 가리키는 복지 기록(누구의 복지인지) — 대기건에는 기록 번호만 있어 따로 읽어 둔다.
+let _welfareRecMap = {};
+function pendingWelfareRecordId(it) {
+    const p = it.payload || {};
+    return p.record_id || (it.entity_type === 'welfare_record' ? (it.entity_id || p.id) : null) || null;
+}
 async function loadPendingCache() {
     _pendingCache = await loadPendingChanges();
+    const ids = [...new Set(_pendingCache
+        .filter(it => WELFARE_ENTITY_TYPES.includes(it.entity_type))
+        .map(pendingWelfareRecordId).filter(Boolean))];
+    _welfareRecMap = {};
+    if (ids.length) {
+        try {
+            const { data } = await db.from('welfare_records')
+                .select('id, employee_id, relation_type, patient_name, treatment_type').in('id', ids);
+            (data || []).forEach(r => { _welfareRecMap[String(r.id)] = r; });
+        } catch (e) { console.warn('[pending] 복지 기록 조회 실패:', e); }
+    }
     return _pendingCache;
 }
 function getPendingForTab(tabId) {
@@ -245,6 +262,45 @@ function renderTabPending() {
 
 // 연차 신청에 딸린 대기건 — 누가 올렸는지(매니저)보다 누구의 연차인지(신청자)가 먼저 보여야 한다.
 const LEAVE_ENTITY_TYPES = ['leave_approval', 'leave_request', 'leave_cancel'];
+const WELFARE_ENTITY_TYPES = ['welfare_record', 'welfare_fulfillment'];
+// 제목에 올린 매니저 대신 해당 직원 이름을 먼저 보여 줄 종류
+const SUBJECT_FIRST_TYPES = [...LEAVE_ENTITY_TYPES, ...WELFARE_ENTITY_TYPES];
+// 복지 대기건의 복지 기록: 신규 등록은 payload 자체, 그 외는 미리 읽어 둔 기록.
+function pendingWelfareRecord(it) {
+    const p = it.payload || {};
+    if (it.entity_type === 'welfare_record' && it.action === 'create') return p;
+    return _welfareRecMap[String(pendingWelfareRecordId(it))] || {};
+}
+function welfareRecordLabel(r) {
+    if (!r) return '';
+    const rel = r.relation_type ? `${r.relation_type}${r.patient_name ? `(${r.patient_name})` : ''}` : '';
+    return [rel, r.treatment_type].filter(Boolean).join(' ');
+}
+function formatWelfarePending(item) {
+    const p = item.payload || {};
+    const label = welfareRecordLabel(pendingWelfareRecord(item));
+    const parts = [];
+    if (item.entity_type === 'welfare_record') {
+        if (p._settlement) { parts.push('퇴사 정산'); if (p.resign_date) parts.push(`퇴사일 ${p.resign_date}`); return parts.join(' · '); }
+        if (item.action === 'create') {
+            parts.push('진료비 복지 등록');
+            if (label) parts.push(label);
+            if (p.total_fee != null) parts.push(`총 ${Number(p.total_fee).toLocaleString()}원`);
+            if (p.start_date) parts.push(`시작 ${p.start_date}`);
+            return parts.join(' · ');
+        }
+        if (item.action === 'delete') { parts.push('진료비 복지 기록 삭제'); if (label) parts.push(label); return parts.join(' · '); }
+        return null;
+    }
+    // welfare_fulfillment
+    if (p.to_year_month) parts.push(`이행 월 변경 ${p.from_year_month} → ${p.to_year_month}`);
+    else if (item.action === 'delete') parts.push(`${p.year_month} 이행 기록 삭제`);
+    else parts.push(`${p.year_month} 이행 ${p.fulfilled ? '체크' : '해제'}`);
+    if (label) parts.push(label);
+    if (p.note) parts.push(`메모: ${p.note}`);
+    if (Array.isArray(p.attachments) && p.attachments.length) parts.push(`사진 ${p.attachments.length}장`);
+    return parts.join(' · ');
+}
 // 대기건이 가리키는 연차 신청 원본: 올릴 때 찍어 둔 스냅샷 → 없으면 현재 신청 목록에서 찾는다.
 function pendingLeaveSource(it) {
     const snap = it.original_snapshot;
@@ -267,6 +323,7 @@ function pendingTargetName(it, empMap) {
         const src = pendingLeaveSource(it);
         return empMap[src.employee_id] || src.employee_name || '';
     }
+    if (WELFARE_ENTITY_TYPES.includes(it.entity_type)) return empMap[pendingWelfareRecord(it).employee_id] || '';
     // 초과근무 결재는 entity_id 가 기록 id 라 직원을 못 짚는다 — 스냅샷에서 가져온다
     if (it.entity_type === 'overtime_approval') {
         const snap = it.original_snapshot || {};
@@ -287,7 +344,7 @@ function renderTabPendingSection(tabId) {
         const target = pendingTargetName(it, empMap);
         const summary = summarizeChange(it);
         // 연차 건: 신청자 이름이 제목, 올린 매니저는 옆에 작게. 그 외: 올린 사람 → 대상.
-        const who = (LEAVE_ENTITY_TYPES.includes(it.entity_type) && target)
+        const who = (SUBJECT_FIRST_TYPES.includes(it.entity_type) && target)
             ? `${target}${target !== creator ? ` <span class="text-gray-400 font-normal text-xs">(${creator} 올림)</span>` : ''}`
             : `${creator}${target ? ` <span class="text-gray-400">→</span> ${target}` : ''}`;
         const actCls = it.action === 'delete' ? 'bg-red-100 text-red-700'
@@ -698,7 +755,7 @@ function openReviewModal(items) {
         const time = dayjs(it.created_at).format('MM-DD HH:mm');
         const summary = summarizeChange(it);
         const target = pendingTargetName(it, empMap);
-        const who = (LEAVE_ENTITY_TYPES.includes(it.entity_type) && target && target !== creator)
+        const who = (SUBJECT_FIRST_TYPES.includes(it.entity_type) && target && target !== creator)
             ? `${target}<br><span class="text-gray-400 font-normal">(${creator} 올림)</span>` : creator;
         return `
             <tr class="border-b hover:bg-gray-50">
@@ -811,6 +868,10 @@ function summarizeChange(item) {
     if (item.entity_type === 'leave_cancel') {
         const ds = (item.payload && Array.isArray(item.payload.dates)) ? item.payload.dates.join(', ') : '';
         return '연차 취소 요청' + (ds ? ` · ${ds}` : '');
+    }
+    if (WELFARE_ENTITY_TYPES.includes(item.entity_type)) {
+        const t = formatWelfarePending(item);
+        if (t) return t;
     }
     if (item.entity_type === 'overtime_approval') {
         const s = item.original_snapshot || {};
