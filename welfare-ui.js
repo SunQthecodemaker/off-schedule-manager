@@ -1,5 +1,5 @@
 // 진료비 복지 — 관리자/매니저 화면 (계산기 / 전체목록 / 이행체크 / 퇴사정산)
-import { state, db, isTestEmployee } from './state.js?v=20261207e';
+import { state, db, isTestEmployee } from './state.js?v=20261207f';
 import {
     loadConfig, loadActiveEmployees, loadAllRecords,
     loadFulfillmentByRecord, loadFulfillmentForRecords, loadAllPendingFulfillment,
@@ -8,11 +8,11 @@ import {
     createRecord, deleteRecord, upsertFulfillment, deleteFulfillment, moveFulfillment, processSettlement,
     uploadFulfillmentPhoto, removeDocsFile, docsSignedUrls, compressImage,
     loadWelfarePosts, loadPostCountsByEmpMonth, loadPostsByEmpMonth,
-} from './welfare.js?v=20261207e';
+} from './welfare.js?v=20261207f';
 import {
     generateConsentHTML, generateSettlementHTML, attachSignaturePad, printHTML,
-} from './welfare-consent.js?v=20261207e';
-import { renderBoardAdminSection } from './welfare-board.js?v=20261207e';
+} from './welfare-consent.js?v=20261207f';
+import { renderBoardAdminSection } from './welfare-board.js?v=20261207f';
 
 // 테스트 직원 노출 여부 — 관리자면 admin 토글, 매니저면 manager 토글 (연차·스케줄 탭과 동일 규칙).
 function welfareShowsTest() {
@@ -381,8 +381,9 @@ async function renderFulfillTab(pane) {
     groups.sort((a, b) => (a.name || '').localeCompare(b.name || '', 'ko'));
     state.welfare.fulfillGroups = groups;   // 팝오버에서 재사용
 
-    // 표시 창: 이번 달 기준 6개월(이번 달 포함, [이번달-5 .. 이번달]). ◀▶ 로 6개월씩 이동.
-    const WINDOW = 6;
+    // 표시 창: 이번 달 기준 12개월(이번 달 포함, [이번달-11 .. 이번달]). ◀▶ 로 12개월씩 이동.
+    // (2026-12-07 사용자 지시: 6개월 → 12개월, 앞쪽 이름·금액 칸을 줄여 달 칸 확보)
+    const WINDOW = 12;
     const curM = dayjs().startOf('month');
     const curYm = curM.format('YYYY-MM');
     // 이번 달·다음 달도 열어 둔다 (2026-08-07 사용자 지시: 월 선택 제한 없음).
@@ -460,7 +461,7 @@ async function renderFulfillTab(pane) {
         const escT = v => String(v ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
         // 칸 안에 미션 제목을 바로 표기 (2줄까지, 넘치면 …). 본문은 마우스를 올리면 보이고, 칸을 누르면 전체가 열린다.
         const missionLine = posted
-            ? `<div style="font-size:10px;line-height:1.2;font-weight:400;text-align:left;padding:0 3px 9px;overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;word-break:break-all">${escT(cellPosts.map(p => p.title).join(' / '))}</div>`
+            ? `<div style="font-size:10px;line-height:1.2;font-weight:400;text-align:left;padding:0 2px 9px;overflow:hidden;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;word-break:break-all">${escT(cellPosts.map(p => p.title).join(' / '))}</div>`
             : '';
         const missionTip = cellPosts.map(p => `\n📸 ${p.title}${p.body ? ' — ' + String(p.body).replace(/\s+/g, ' ').slice(0, 120) : ''}`).join('');
         const marks =
@@ -506,27 +507,27 @@ async function renderFulfillTab(pane) {
             <span class="text-gray-400">· 모든 달 클릭 가능 → 이행·메모·사진 편집</span>
         </div>
         <div class="flex items-center gap-2 mb-2">
-            <button id="wf-nav-prev" class="px-3 py-1 rounded text-sm ${canOlder ? 'bg-gray-200 hover:bg-gray-300' : 'bg-gray-100 text-gray-300 cursor-not-allowed'}" ${canOlder ? '' : 'disabled'}>◀ 이전 6개월</button>
+            <button id="wf-nav-prev" class="px-3 py-1 rounded text-sm ${canOlder ? 'bg-gray-200 hover:bg-gray-300' : 'bg-gray-100 text-gray-300 cursor-not-allowed'}" ${canOlder ? '' : 'disabled'}>◀ 이전 12개월</button>
             <span class="text-sm font-semibold text-gray-700" style="min-width:120px;text-align:center">${rangeLabel}</span>
-            <button id="wf-nav-next" class="px-3 py-1 rounded text-sm ${canNewer ? 'bg-gray-200 hover:bg-gray-300' : 'bg-gray-100 text-gray-300 cursor-not-allowed'}" ${canNewer ? '' : 'disabled'}>다음 6개월 ▶</button>
+            <button id="wf-nav-next" class="px-3 py-1 rounded text-sm ${canNewer ? 'bg-gray-200 hover:bg-gray-300' : 'bg-gray-100 text-gray-300 cursor-not-allowed'}" ${canNewer ? '' : 'disabled'}>다음 12개월 ▶</button>
             ${anchorEnd !== curYm ? `<button id="wf-nav-now" class="px-2 py-1 rounded text-sm bg-blue-50 text-blue-600 hover:bg-blue-100">오늘</button>` : ''}
         </div>
         <div id="wf-grid-scroll" class="overflow-x-auto border rounded shadow-sm" style="max-width:100%">
-            <table class="text-xs w-full" style="border-collapse:collapse;table-layout:fixed;min-width:980px">
+            <table class="text-xs w-full" style="border-collapse:collapse;table-layout:fixed;min-width:1100px">
                 <colgroup>
-                    <col style="width:12%">
-                    <col style="width:9%">
-                    <col style="width:8%">
+                    <col style="width:6.5%">
                     <col style="width:7%">
-                    <col style="width:9%">
-                    ${months.map(() => `<col style="width:${(55 / months.length).toFixed(3)}%">`).join('')}
+                    <col style="width:5.5%">
+                    <col style="width:4.5%">
+                    <col style="width:6.5%">
+                    ${months.map(() => `<col style="width:${(70 / months.length).toFixed(3)}%">`).join('')}
                 </colgroup>
                 <thead><tr class="bg-gray-100">
-                    <th class="sticky left-0 z-10 bg-gray-100 border p-2 text-left">직원</th>
-                    <th class="border p-2 text-right">총 진료비<br><span class="text-gray-400 font-normal">(원)</span></th>
-                    <th class="border p-2 text-right">월 차감<br><span class="text-gray-400 font-normal">(합계)</span></th>
-                    <th class="border p-2 text-center">이행<br><span class="text-gray-400 font-normal">(개월)</span></th>
-                    <th class="border p-2 text-right">잔여<br><span class="text-gray-400 font-normal">(합계)</span></th>
+                    <th class="sticky left-0 z-10 bg-gray-100 border p-1 text-left">직원</th>
+                    <th class="border p-1 text-right">총 진료비</th>
+                    <th class="border p-1 text-right">월 차감</th>
+                    <th class="border p-1 text-center">이행</th>
+                    <th class="border p-1 text-right">잔여</th>
                     ${months.map(ym => `<th class="border p-1 text-center ${ym===curYm?'bg-blue-100 font-bold':'bg-gray-50'}">${ym.slice(2).replace('-', '.')}</th>`).join('')}
                 </tr></thead>
                 <tbody>
@@ -537,19 +538,19 @@ async function renderFulfillTab(pane) {
                             : `<span class="text-green-600 font-semibold">완납</span>`;
                         const recTip = g.recs.map(r => `${r.start_date} ${r.treatment_type} ${r.treatment_details || ''} (${formatNum(r.total_fee)}원)`).join(' / ').replace(/"/g, '&quot;');
                         return `<tr class="hover:bg-blue-50">
-                        <td class="sticky left-0 z-10 bg-white border p-2" style="overflow:hidden">
-                            <div class="font-medium text-sm">${g.name}</div>
-                            <div class="text-gray-400 truncate" style="font-size:11px" title="${recTip}">진료 ${g.recs.length}건</div>
+                        <td class="sticky left-0 z-10 bg-white border p-1" style="overflow:hidden">
+                            <div class="font-medium whitespace-nowrap">${g.name}</div>
+                            <div class="text-gray-400 truncate" style="font-size:10px" title="${recTip}">진료 ${g.recs.length}건</div>
                         </td>
-                        <td class="border p-2 text-right whitespace-nowrap">${formatNum(info.totalFee)}</td>
-                        <td class="border p-2 text-right whitespace-nowrap">${formatNum(info.monthlySum)}</td>
-                        <td class="border p-2 text-center whitespace-nowrap">
+                        <td class="border p-1 text-right whitespace-nowrap" style="font-size:11px">${formatNum(info.totalFee)}</td>
+                        <td class="border p-1 text-right whitespace-nowrap" style="font-size:11px">${formatNum(info.monthlySum)}</td>
+                        <td class="border p-1 text-center whitespace-nowrap" style="font-size:11px">
                             <div>${info.months}개월</div>
-                            <div class="mt-1 bg-gray-200 rounded-full overflow-hidden" style="height:4px;width:52px;margin-left:auto;margin-right:auto">
+                            <div class="mt-1 bg-gray-200 rounded-full overflow-hidden" style="height:4px;width:32px;margin-left:auto;margin-right:auto">
                                 <div class="bg-green-500 h-full" style="width:${info.pct}%"></div>
                             </div>
                         </td>
-                        <td class="border p-2 text-right whitespace-nowrap">${remainTxt}</td>
+                        <td class="border p-1 text-right whitespace-nowrap" style="font-size:11px">${remainTxt}</td>
                         ${months.map(ym => cellHTML(g, ym)).join('')}
                     </tr>`;
                     }).join('')}
@@ -564,7 +565,7 @@ async function renderFulfillTab(pane) {
         openCellPopover(pane, Number(cell.dataset.emp), cell.dataset.ym);
     });
 
-    // ◀▶ 창 이동 (6개월씩) / 오늘로 복귀
+    // ◀▶ 창 이동 (12개월씩) / 오늘로 복귀
     const goto = (ym) => { state.welfare.fulfillAnchorEnd = ym; renderFulfillTab(pane); };
     const prev = pane.querySelector('#wf-nav-prev');
     const next = pane.querySelector('#wf-nav-next');
