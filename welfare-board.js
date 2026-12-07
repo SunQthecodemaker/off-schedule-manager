@@ -4,14 +4,14 @@
 // 사진은 docs 버킷(비공개) → 표시는 signed URL. 이행체크 첨부와 동일 패턴.
 // 삭제는 소프트 삭제(deleted_at) — 직원이 올린 원본 데이터라 실수 삭제도 복원 가능해야 한다.
 // 관리자가 휴지통에서 확인 후 "영구 삭제"해야만 완전히 사라진다 (purgeWelfarePost).
-import { state, db, isTestEmployee } from './state.js?v=20261207c';
+import { state, db, isTestEmployee } from './state.js?v=20261207d';
 import {
     loadWelfarePosts, loadDeletedWelfarePosts, createWelfarePost, updateWelfarePost,
     deleteWelfarePost, restoreWelfarePost, purgeWelfarePost,
     uploadPostPhoto, removeDocsFile, compressImage, currentYearMonth,
     loadFulfillmentForRecords, loadAllPendingFulfillment, upsertFulfillment,
     loadAllRecords, loadConfig, computeRemaining,
-} from './welfare.js?v=20261207c';
+} from './welfare.js?v=20261207d';
 
 // 작성 가능한 월 목록 — 지난 11개월 ~ 다음 달 (8월에 7월분·9월분 모두 입력 가능).
 // 기본 선택은 항상 이번 달.
@@ -388,11 +388,61 @@ function fulfillStatusFor(employeeId, ym, committed, pending) {
     return { cls: 'bg-white text-gray-400 border', label: '미인정' };
 }
 
+// ── 미션 대상·시행 판정 (전체 글 상단 현황 / 월별 보기 / 직원별 보기 공용) ──
+// 그 달에 미션이 필요한 진료 건인가 — 그 달까지 시작됐고, 아직 완납 전이거나 그 달 이행이 인정된 건.
+// (완납된 건은 더 이상 미션이 필요 없지만, 이행이 인정된 지난 달은 "한 달"로 남긴다)
+function isTargetRecord(r, ym, ctx) {
+    if (r.status !== 'Active') return false;
+    if (dayjs(r.start_date).startOf('month').format('YYYY-MM') > ym) return false;
+    const cfg = state.welfare?.config;
+    if (!cfg) return true;
+    if (computeRemaining(r, ctx.byRec[r.id] || [], cfg).remaining > 0) return true;
+    const c = ctx.committed[`${r.id}_${ym}`];
+    return !!(c && c.fulfilled === true);
+}
+
+// 직원의 그 달 상태. 대상이 아니면 null.
+// done(한 사람) = 그 달 미션 글을 올렸거나 그 달 이행이 인정됨.
+function missionState(empId, ym, ctx) {
+    const recs = (state.welfare?.records || []).filter(r => r.employee_id === empId && isTargetRecord(r, ym, ctx));
+    if (!recs.length) return null;
+    const st = fulfillStatusFor(empId, ym, ctx.committed, ctx.pending);
+    const approved = st.label === '이행 인정됨';
+    const cnt = ctx.postCnt[`${empId}_${ym}`] || 0;
+    return { cnt, approved, waiting: st.label === '승인 대기', done: cnt > 0 || approved };
+}
+
+function missionStateText(ms) {
+    if (!ms) return '대상 아님';
+    if (!ms.done) return '미등록';
+    return [ms.cnt ? `글 ${ms.cnt}건` : '', ms.approved ? '✓ 인정' : (ms.waiting ? '승인 대기' : '')].filter(Boolean).join(' · ');
+}
+
+// 복지 진료 기록이 있는 직원 전원 (테스트 직원은 토글 따름). [{id, name}] 이름순.
+function welfareEmployees() {
+    const map = new Map();
+    (state.welfare?.records || []).forEach(r => {
+        if (r.status !== 'Active' || !r.employee) return;
+        if (!adminShowsTest() && isTestEmployee(r.employee)) return;
+        map.set(r.employee_id, r.employee.name || '?');
+    });
+    return [...map].map(([id, name]) => ({ id, name })).sort((a, b) => a.name.localeCompare(b.name, 'ko'));
+}
+
+const DONE_BOX = 'bg-green-100 border-green-400 text-green-900';
+const TODO_BOX = 'bg-red-100 border-red-400 text-red-900';
+const NA_BOX   = 'bg-gray-100 border-gray-300 text-gray-500';
+const boxOf = ms => !ms ? NA_BOX : (ms.done ? DONE_BOX : TODO_BOX);
+
 export async function renderBoardAdminSection(pane) {
     if (!pane) return;
     state.welfareBoard ??= { ym: '', empId: '', view: 'active' };
     const f = state.welfareBoard;
     const months = monthOptions().slice().reverse();
+    const thisMonth = currentYearMonth();
+    if (f.view === 'month' && !f.ym) f.ym = thisMonth;   // 월별 보기는 항상 한 달을 본다
+    const tabCls = v => (f.view === v || (v === 'active' && !['month', 'emp', 'trash'].includes(f.view)))
+        ? 'bg-blue-600 text-white' : 'bg-gray-100 text-gray-600';
 
     pane.innerHTML = `
         <div class="bg-blue-50 border border-blue-200 rounded p-3 mb-4 text-sm">
@@ -400,23 +450,29 @@ export async function renderBoardAdminSection(pane) {
             직원들이 올린 <b>블로그 글 / 미션 인증</b>입니다. 사진을 클릭하면 원본이 열립니다.
             <span class="block text-xs text-blue-600 mt-1">※ 삭제해도 바로 없어지지 않고 휴지통으로 이동합니다. 실수로 지웠으면 휴지통에서 복원하세요.</span>
         </div>
-        <div class="flex gap-2 mb-3">
-            <button id="wba-tab-active" data-keep-enabled class="px-3 py-1.5 rounded text-sm font-semibold ${f.view !== 'trash' ? 'bg-blue-600 text-white' : 'bg-gray-100 text-gray-600'}">📋 전체 글</button>
-            <button id="wba-tab-trash" data-keep-enabled class="px-3 py-1.5 rounded text-sm font-semibold ${f.view === 'trash' ? 'bg-blue-600 text-white' : 'bg-gray-100 text-gray-600'}">🗑 휴지통</button>
+        <div class="flex gap-2 mb-3 flex-wrap">
+            <button data-view="active" data-keep-enabled class="wba-tab px-3 py-1.5 rounded text-sm font-semibold ${tabCls('active')}">📋 전체 글</button>
+            <button data-view="month" data-keep-enabled class="wba-tab px-3 py-1.5 rounded text-sm font-semibold ${tabCls('month')}">📅 월별 보기</button>
+            <button data-view="emp" data-keep-enabled class="wba-tab px-3 py-1.5 rounded text-sm font-semibold ${tabCls('emp')}">👤 직원별 보기</button>
+            <button data-view="trash" data-keep-enabled class="wba-tab px-3 py-1.5 rounded text-sm font-semibold ${tabCls('trash')}">🗑 휴지통</button>
         </div>
         <div class="flex flex-wrap gap-2 items-end mb-3">
-            <div>
+            <div class="${f.view === 'emp' ? 'hidden' : ''}">
                 <label class="block text-xs font-semibold mb-1">해당 월</label>
                 <select id="wba-ym" data-keep-enabled class="border p-2 rounded text-sm">
-                    <option value="">전체 월</option>
-                    ${months.map(m => `<option value="${m}" ${f.ym === m ? 'selected' : ''}>${monthLabel(m)}</option>`).join('')}
+                    ${f.view === 'month' ? '' : '<option value="">전체 월</option>'}
+                    ${months.map(m => `<option value="${m}" ${f.ym === m ? 'selected' : ''}>${monthLabel(m)}${m === thisMonth ? ' (이번 달)' : ''}</option>`).join('')}
                 </select>
             </div>
-            <div>
+            <div class="${f.view === 'month' ? 'hidden' : ''}">
                 <label class="block text-xs font-semibold mb-1">직원</label>
                 <select id="wba-emp" data-keep-enabled class="border p-2 rounded text-sm"><option value="">전체</option></select>
             </div>
             <button id="wba-reload" data-keep-enabled class="px-3 py-2 bg-gray-200 rounded text-sm">새로고침</button>
+            <div class="flex items-center gap-3 text-xs text-gray-600 ${['month', 'emp'].includes(f.view) ? '' : 'hidden'}">
+                <span class="flex items-center gap-1"><span class="inline-block w-3 h-3 rounded-sm bg-green-200 border border-green-400"></span>미션 함</span>
+                <span class="flex items-center gap-1"><span class="inline-block w-3 h-3 rounded-sm bg-red-200 border border-red-400"></span>아직 안 함</span>
+            </div>
             <div id="wba-summary" class="text-sm text-gray-600 ml-auto"></div>
         </div>
         <div id="wba-targets"></div>
@@ -426,12 +482,15 @@ export async function renderBoardAdminSection(pane) {
     const listHost = $('#wba-list');
 
     async function load() {
-        const isTrash = f.view === 'trash';
+        const view = ['month', 'emp', 'trash'].includes(f.view) ? f.view : 'active';
+        const isTrash = view === 'trash';
+        // 직원별 보기는 모든 달이 필요하므로 월 조건 없이 불러온다.
+        const ymFilter = view === 'emp' ? null : (f.ym || null);
         let posts = [];
         try {
             posts = isTrash
-                ? await loadDeletedWelfarePosts({ yearMonth: f.ym || null })
-                : await loadWelfarePosts({ yearMonth: f.ym || null });
+                ? await loadDeletedWelfarePosts({ yearMonth: ymFilter })
+                : await loadWelfarePosts({ yearMonth: ymFilter });
         } catch (e) {
             listHost.innerHTML = `<p class="text-red-600 p-4">불러오기 실패: ${esc(e.message)}</p>`;
             return;
@@ -440,21 +499,9 @@ export async function renderBoardAdminSection(pane) {
         // 테스트 직원은 토글에 따라 제외 (복지 탭 다른 화면과 동일 규칙)
         if (!adminShowsTest()) posts = posts.filter(p => !isTestEmployee(p.employee));
 
-        // 직원 필터 옵션 — 실제 글이 있는 직원만
-        const empSel = $('#wba-emp');
-        const emps = [];
-        posts.forEach(p => {
-            if (p.employee && !emps.some(e => e.id === p.employee.id)) emps.push(p.employee);
-        });
-        emps.sort((a, b) => (a.name || '').localeCompare(b.name || '', 'ko'));
-        empSel.innerHTML = `<option value="">전체 직원</option>` + emps.map(e =>
-            `<option value="${e.id}" ${String(f.empId) === String(e.id) ? 'selected' : ''}>${esc(e.name)}</option>`).join('');
-
-        const filtered = f.empId ? posts.filter(p => String(p.employee_id) === String(f.empId)) : posts;
-
-        // 이행월 배정 — 대상 진료 건들의 전체 달 committed/pending 을 한 번에 불러와 카드별로 조회.
+        // 이행 데이터 — 대상 진료 건들의 전체 달 committed/pending 을 한 번에 불러와 카드·현황에서 조회.
         // (year_month 필터 없이 전부 불러오므로, 관리자가 배정 월을 바꿔도 재조회 없이 즉시 배지 갱신 가능)
-        let fulfillCommitted = {}, fulfillPending = {};
+        const ctx = { committed: {}, pending: {}, byRec: {}, postCnt: {} };
         if (!isTrash) {
             try {
                 if (!(state.welfare?.records || []).length) state.welfare.records = await loadAllRecords();
@@ -462,28 +509,31 @@ export async function renderBoardAdminSection(pane) {
             } catch (e) { console.warn('[board] 복지 기록 로드 실패:', e.message); }
             const recordIds = (state.welfare?.records || []).filter(r => r.status === 'Active').map(r => r.id);
             if (recordIds.length) {
-                [fulfillCommitted, fulfillPending] = await Promise.all([
+                [ctx.committed, ctx.pending] = await Promise.all([
                     loadFulfillmentForRecords(recordIds),
                     loadAllPendingFulfillment(),
                 ]);
             }
-        }
-        renderTargets(isTrash ? null : posts, fulfillCommitted, fulfillPending);
-
-        $('#wba-summary').textContent = isTrash
-            ? `휴지통 ${filtered.length}건`
-            : `${filtered.length}건 · 참여 직원 ${new Set(filtered.map(p => p.employee_id)).size}명`;
-
-        if (!filtered.length) {
-            listHost.innerHTML = `<div class="text-center text-gray-500 py-10">${isTrash ? '휴지통이 비어 있습니다.' : '해당 조건의 글이 없습니다.'}</div>`;
-            return;
+            Object.values(ctx.committed).forEach(row => { (ctx.byRec[row.record_id] ??= []).push(row); });
+            posts.forEach(p => { const k = `${p.employee_id}_${p.year_month}`; ctx.postCnt[k] = (ctx.postCnt[k] || 0) + 1; });
         }
 
-        const urlMap = await signedUrlMap(filtered.flatMap(p => p.photos || []));
+        // 직원 필터 옵션 — 전체 글·휴지통은 실제 글이 있는 직원만, 직원별 보기는 복지 대상 직원 전원(+글 쓴 직원)
+        const empSel = $('#wba-emp');
+        const emps = view === 'emp' ? welfareEmployees() : [];
+        posts.forEach(p => {
+            if (p.employee && !emps.some(e => e.id === p.employee.id)) emps.push({ id: p.employee.id, name: p.employee.name });
+        });
+        emps.sort((a, b) => (a.name || '').localeCompare(b.name || '', 'ko'));
+        empSel.innerHTML = `<option value="">전체 직원</option>` + emps.map(e =>
+            `<option value="${e.id}" ${String(f.empId) === String(e.id) ? 'selected' : ''}>${esc(e.name)}</option>`).join('');
+
         const canDelete = state.userRole === 'admin';
+        let urlMap = {};
+        let shown = [];   // 이번에 화면에 카드로 그려지는 글 (버튼 동작에서 글을 찾을 때 사용)
 
-        listHost.innerHTML = `<div class="grid grid-cols-1 lg:grid-cols-2 gap-3">${filtered.map(p => {
-            const st = isTrash ? null : fulfillStatusFor(p.employee_id, p.year_month, fulfillCommitted, fulfillPending);
+        const cardHTML = (p) => {
+            const st = isTrash ? null : fulfillStatusFor(p.employee_id, p.year_month, ctx.committed, ctx.pending);
             return `
             <div class="border rounded p-3 bg-white ${isTrash ? 'opacity-75' : ''}">
                 <div class="flex items-start justify-between gap-2 mb-1">
@@ -513,9 +563,96 @@ export async function renderBoardAdminSection(pane) {
                     <span class="wba-assign-status px-2 py-0.5 rounded text-xs ${st.cls}">${st.label}</span>
                 </div>` : ''}
             </div>`;
-        }).join('')}</div>`;
+        };
+        const cardsGrid = list => `<div class="grid grid-cols-1 lg:grid-cols-2 gap-3">${list.map(cardHTML).join('')}</div>`;
+        // 색 구분 묶음 — 제목 줄 + 글 카드들(없으면 안내 문구)
+        const sectionHTML = (title, ms, list) => `
+            <div class="border rounded mb-3 overflow-hidden ${boxOf(ms)}">
+                <div class="px-3 py-2 text-sm"><b>${title}</b> <span class="text-xs ml-1">${missionStateText(ms)}</span></div>
+                <div class="p-3 bg-white bg-opacity-60">
+                    ${list.length ? cardsGrid(list) : `<div class="text-sm text-gray-500">올린 글이 없습니다.</div>`}
+                </div>
+            </div>`;
+
+        if (view === 'month') {
+            // ── 월별 보기: 그 달 대상자 전원을 한 사람씩, 안 한 사람이 앞 ──
+            const ym = f.ym || thisMonth;
+            const rows = welfareEmployees()
+                .map(e => ({ ...e, ms: missionState(e.id, ym, ctx) }))
+                .filter(r => r.ms)
+                .sort((a, b) => (a.ms.done - b.ms.done) || a.name.localeCompare(b.name, 'ko'));
+            const targetIds = new Set(rows.map(r => r.id));
+            const others = posts.filter(p => !targetIds.has(p.employee_id));   // 대상이 아닌데 글을 올린 경우
+            shown = posts;
+            urlMap = await signedUrlMap(shown.flatMap(p => p.photos || []));
+            const doneCnt = rows.filter(r => r.ms.done).length;
+            $('#wba-summary').textContent = `${monthLabel(ym)} · 대상 ${rows.length}명 · 함 ${doneCnt}명 · 안 함 ${rows.length - doneCnt}명`;
+            renderTargets(null, ctx);
+            listHost.innerHTML = (rows.length
+                ? rows.map(r => sectionHTML(esc(r.name), r.ms, posts.filter(p => p.employee_id === r.id))).join('')
+                : `<div class="text-center text-gray-500 py-10">${monthLabel(ym)} 미션 대상자가 없습니다.</div>`)
+                + (others.length ? sectionHTML('이 달 대상이 아닌 직원의 글', null, others) : '');
+        } else if (view === 'emp') {
+            // ── 직원별 보기: 직원마다 최근 12개월을 달 칸으로. 직원을 고르면 달별 글까지 ──
+            const ymList = monthOptions().filter(m => m <= thisMonth || ctx.postCnt[`${f.empId}_${m}`]);
+            const list = f.empId ? emps.filter(e => String(e.id) === String(f.empId)) : emps;
+            const blocks = list.map(e => {
+                const cells = ymList.map(m => ({ ym: m, ms: missionState(e.id, m, ctx), cnt: ctx.postCnt[`${e.id}_${m}`] || 0 }))
+                    .filter(c => c.ms || c.cnt);
+                const need = cells.filter(c => c.ms).length, done = cells.filter(c => c.ms && c.ms.done).length;
+                return { e, cells, need, done };
+            });
+            const picked = f.empId ? blocks[0] : null;
+            shown = picked ? posts.filter(p => String(p.employee_id) === String(f.empId)) : [];
+            urlMap = await signedUrlMap(shown.flatMap(p => p.photos || []));
+            $('#wba-summary').textContent = picked
+                ? `${picked.e.name} · 대상 ${picked.need}개월 중 ${picked.done}개월 함`
+                : `직원 ${blocks.length}명 · 최근 12개월`;
+            renderTargets(null, ctx);
+            if (!blocks.length) {
+                listHost.innerHTML = `<div class="text-center text-gray-500 py-10">복지 대상 직원이 없습니다.</div>`;
+            } else {
+                listHost.innerHTML = blocks.map(b => `
+                    <div class="border rounded p-3 mb-3 bg-white">
+                        <div class="flex items-center gap-2 flex-wrap mb-2">
+                            <span class="font-bold">${esc(b.e.name)}</span>
+                            <span class="text-xs text-gray-500">대상 ${b.need}개월 중 ${b.done}개월 함${b.need - b.done ? ` · <b class="text-red-600">${b.need - b.done}개월 안 함</b>` : ''}</span>
+                            ${picked ? '' : `<button data-keep-enabled data-emp="${b.e.id}" class="wba-pick-emp text-xs px-2 py-1 bg-gray-200 rounded ml-auto">글 보기</button>`}
+                        </div>
+                        <div class="flex gap-2 flex-wrap">
+                            ${b.cells.length ? b.cells.map(c => `
+                                <button data-keep-enabled data-ym="${c.ym}" title="누르면 ${monthLabel(c.ym)} 월별 보기로 이동"
+                                    class="wba-pick-ym px-2 py-1 rounded border text-xs ${boxOf(c.ms)}">
+                                    <b>${c.ym.slice(2).replace('-', '.')}</b><span class="block">${missionStateText(c.ms)}${!c.ms && c.cnt ? ` · 글 ${c.cnt}건` : ''}</span>
+                                </button>`).join('') : '<span class="text-sm text-gray-400">최근 12개월 안에 대상 달이 없습니다.</span>'}
+                        </div>
+                    </div>`).join('')
+                    + (picked ? picked.cells.slice().reverse().map(c =>
+                        sectionHTML(monthLabel(c.ym), c.ms, shown.filter(p => p.year_month === c.ym))).join('') : '');
+            }
+        } else {
+            // ── 전체 글 / 휴지통 ──
+            const filtered = f.empId ? posts.filter(p => String(p.employee_id) === String(f.empId)) : posts;
+            shown = filtered;
+            $('#wba-summary').textContent = isTrash
+                ? `휴지통 ${filtered.length}건`
+                : `${filtered.length}건 · 참여 직원 ${new Set(filtered.map(p => p.employee_id)).size}명`;
+            renderTargets(isTrash ? null : posts, ctx);
+            if (!filtered.length) {
+                listHost.innerHTML = `<div class="text-center text-gray-500 py-10">${isTrash ? '휴지통이 비어 있습니다.' : '해당 조건의 글이 없습니다.'}</div>`;
+                return;
+            }
+            urlMap = await signedUrlMap(filtered.flatMap(p => p.photos || []));
+            listHost.innerHTML = cardsGrid(filtered);
+        }
 
         bindPhotoOpen(listHost);
+        listHost.querySelectorAll('.wba-pick-emp').forEach(b => {
+            b.onclick = () => { f.empId = b.dataset.emp; load(); };
+        });
+        listHost.querySelectorAll('.wba-pick-ym').forEach(b => {
+            b.onclick = () => { f.view = 'month'; f.ym = b.dataset.ym; f.empId = ''; renderBoardAdminSection(pane); };
+        });
         listHost.querySelectorAll('.wba-del').forEach(b => {
             b.onclick = async () => {
                 if (!confirm('이 글을 휴지통으로 이동할까요? (직원이 올린 글입니다 — 필요하면 휴지통에서 복원할 수 있습니다)')) return;
@@ -544,7 +681,7 @@ export async function renderBoardAdminSection(pane) {
                     const wrap = inp.closest('.wba-assign');
                     const empId = Number(wrap.dataset.emp);
                     const badge = wrap.querySelector('.wba-assign-status');
-                    const st = fulfillStatusFor(empId, inp.value, fulfillCommitted, fulfillPending);
+                    const st = fulfillStatusFor(empId, inp.value, ctx.committed, ctx.pending);
                     badge.className = `wba-assign-status px-2 py-0.5 rounded text-xs ${st.cls}`;
                     badge.textContent = st.label;
                 });
@@ -558,7 +695,7 @@ export async function renderBoardAdminSection(pane) {
                     if (!ym) { alert('배정할 월을 선택하세요.'); return; }
                     const elig = eligibleActiveRecords(empId, ym);
                     if (!elig.length) { alert(`${monthLabel(ym)} 에는 아직 시작되지 않은 진료라 대상 진료 기록이 없습니다.`); return; }
-                    const post = filtered.find(x => x.id === postId);
+                    const post = shown.find(x => x.id === postId);
                     btn.disabled = true; btn.textContent = '저장 중…';
                     try {
                         let staged = false;
@@ -579,38 +716,21 @@ export async function renderBoardAdminSection(pane) {
         }
     }
 
-    // 미션 대상자 현황 — 그 달에 미션이 필요한 직원 전원을 보여 주고, 한 사람(초록)과 아직 안 한 사람(빨강)을 배경색으로 구분.
-    //  · 대상 = 그 달까지 시작된 활성 진료 건이 있고 아직 완납 전인 직원 (이행체크 탭과 같은 규칙)
-    //  · 한 사람 = 그 달 미션 글을 올렸거나, 그 달 이행이 인정된 직원
-    //  · 월 필터가 "전체 월" 이면 이번 달 기준
-    function renderTargets(posts, committed, pending) {
+    // 전체 글 상단의 미션 대상자 현황 — 그 달 대상자 전원을 이름 칸으로, 한 사람(초록)·안 한 사람(빨강).
+    // 월 필터가 "전체 월" 이면 이번 달 기준. posts 가 null 이면(월별·직원별·휴지통) 숨긴다.
+    function renderTargets(posts, ctx) {
         const host = $('#wba-targets');
         if (!posts) { host.innerHTML = ''; return; }
-        const ym = f.ym || currentYearMonth();
-        const cfg = state.welfare?.config;
-        const byRec = {};
-        Object.values(committed).forEach(row => { (byRec[row.record_id] ??= []).push(row); });
-        const targets = new Map();
-        (state.welfare?.records || []).forEach(r => {
-            if (r.status !== 'Active' || !r.employee) return;
-            if (!adminShowsTest() && isTestEmployee(r.employee)) return;
-            if (dayjs(r.start_date).startOf('month').format('YYYY-MM') > ym) return;
-            if (cfg && computeRemaining(r, byRec[r.id] || [], cfg).remaining <= 0) return;   // 완납 건은 미션 불필요
-            targets.set(r.employee_id, r.employee.name || '?');
-        });
-        if (!targets.size) {
+        const ym = f.ym || thisMonth;
+        const rows = welfareEmployees()
+            .map(e => ({ ...e, ms: missionState(e.id, ym, ctx) }))
+            .filter(r => r.ms)
+            .sort((a, b) => (a.ms.done - b.ms.done) || a.name.localeCompare(b.name, 'ko'));
+        if (!rows.length) {
             host.innerHTML = `<div class="border rounded p-3 mb-3 bg-white text-sm text-gray-500">${monthLabel(ym)} 미션 대상자가 없습니다.</div>`;
             return;
         }
-        const postCnt = {};
-        posts.forEach(p => { if (p.year_month === ym) postCnt[p.employee_id] = (postCnt[p.employee_id] || 0) + 1; });
-        const rows = [...targets].map(([id, name]) => {
-            const st = fulfillStatusFor(id, ym, committed, pending);
-            const approved = st.label === '이행 인정됨';
-            const cnt = postCnt[id] || 0;
-            return { id, name, cnt, approved, waiting: st.label === '승인 대기', done: cnt > 0 || approved };
-        }).sort((a, b) => (a.done - b.done) || a.name.localeCompare(b.name, 'ko'));
-        const doneCnt = rows.filter(r => r.done).length;
+        const doneCnt = rows.filter(r => r.ms.done).length;
         host.innerHTML = `
             <div class="border rounded p-3 mb-3 bg-white">
                 <div class="flex items-center gap-3 flex-wrap mb-2">
@@ -621,12 +741,10 @@ export async function renderBoardAdminSection(pane) {
                 </div>
                 <div class="flex gap-2 flex-wrap">
                     ${rows.map(r => `
-                        <button data-keep-enabled data-emp="${r.id}" ${r.cnt ? '' : 'disabled'} title="${r.cnt ? '누르면 이 직원 글만 보기 (다시 누르면 해제)' : '이 달에 올린 글이 없습니다'}"
-                            class="wba-target px-3 py-1.5 rounded border text-sm ${r.done ? 'bg-green-100 border-green-400 text-green-900' : 'bg-red-100 border-red-400 text-red-900'} ${String(f.empId) === String(r.id) ? 'ring-2 ring-blue-500' : ''}">
+                        <button data-keep-enabled data-emp="${r.id}" ${r.ms.cnt ? '' : 'disabled'} title="${r.ms.cnt ? '누르면 이 직원 글만 보기 (다시 누르면 해제)' : '이 달에 올린 글이 없습니다'}"
+                            class="wba-target px-3 py-1.5 rounded border text-sm ${boxOf(r.ms)} ${String(f.empId) === String(r.id) ? 'ring-2 ring-blue-500' : ''}">
                             <b>${esc(r.name)}</b>
-                            <span class="text-xs ml-1">${r.done
-                                ? [r.cnt ? `글 ${r.cnt}건` : '', r.approved ? '✓ 인정' : (r.waiting ? '승인 대기' : '')].filter(Boolean).join(' · ')
-                                : '미등록'}</span>
+                            <span class="text-xs ml-1">${missionStateText(r.ms)}</span>
                         </button>`).join('')}
                 </div>
             </div>`;
@@ -635,8 +753,13 @@ export async function renderBoardAdminSection(pane) {
         });
     }
 
-    $('#wba-tab-active').addEventListener('click', () => { f.view = 'active'; f.empId = ''; renderBoardAdminSection(pane); });
-    $('#wba-tab-trash').addEventListener('click', () => { f.view = 'trash'; f.empId = ''; renderBoardAdminSection(pane); });
+    pane.querySelectorAll('.wba-tab').forEach(b => {
+        b.addEventListener('click', () => {
+            f.view = b.dataset.view; f.empId = '';
+            if (f.view === 'month' && !f.ym) f.ym = thisMonth;
+            renderBoardAdminSection(pane);
+        });
+    });
     $('#wba-ym').addEventListener('change', e => { f.ym = e.target.value; load(); });
     $('#wba-emp').addEventListener('change', e => { f.empId = e.target.value; load(); });
     $('#wba-reload').addEventListener('click', () => load());
