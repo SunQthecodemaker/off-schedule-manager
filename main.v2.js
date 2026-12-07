@@ -1,13 +1,13 @@
-import { state, db } from './state.js?v=20261126a';
+import { state, db } from './state.js?v=20261207a';
 import { _, _all, show, hide } from './utils.js';
-import { renderScheduleManagement } from './schedule.js?v=20261126a';
-import { assignManagementEventHandlers, getManagementHTML, getDepartmentManagementHTML, getLeaveListHTML, getLeaveManagementHTML, handleBulkRegister, getLeaveStatusHTML, addLeaveStatusEventListeners, formatLeaveChange, reconcileHolidayLeaves } from './management.js?v=20261126a';
-import { renderDocumentReviewTab, renderTemplatesManagement } from './documents.js?v=20261126a';
-import { renderEmployeePortal, getManagerPerm } from './employee-portal-final.js?v=20261126a';
-import { renderMobileAdminPortal } from './mobile-admin.js?v=20261126a';
-import { loadPendingChanges, approvePendingChange, rejectPendingChange, approveAllPending, rejectAllPending } from './staging.js?v=20261126a';
-import { renderWelfareTab } from './welfare-ui.js?v=20261126a';
-import { renderOvertimeTab } from './overtime.js?v=20261126a';
+import { renderScheduleManagement } from './schedule.js?v=20261207a';
+import { assignManagementEventHandlers, getManagementHTML, getDepartmentManagementHTML, getLeaveListHTML, getLeaveManagementHTML, handleBulkRegister, getLeaveStatusHTML, addLeaveStatusEventListeners, formatLeaveChange, reconcileHolidayLeaves } from './management.js?v=20261207a';
+import { renderDocumentReviewTab, renderTemplatesManagement } from './documents.js?v=20261207a';
+import { renderEmployeePortal, getManagerPerm } from './employee-portal-final.js?v=20261207a';
+import { renderMobileAdminPortal } from './mobile-admin.js?v=20261207a';
+import { loadPendingChanges, approvePendingChange, rejectPendingChange, approveAllPending, rejectAllPending } from './staging.js?v=20261207a';
+import { renderWelfareTab } from './welfare-ui.js?v=20261207a';
+import { renderOvertimeTab } from './overtime.js?v=20261207a';
 
 // Safely initialize dayjs plugins
 if (window.dayjs_plugin_isSameOrAfter) {
@@ -243,10 +243,30 @@ function renderTabPending() {
     host.innerHTML = isAdminView() ? renderTabPendingSection(state.management.activeTab) : '';
 }
 
+// 연차 신청에 딸린 대기건 — 누가 올렸는지(매니저)보다 누구의 연차인지(신청자)가 먼저 보여야 한다.
+const LEAVE_ENTITY_TYPES = ['leave_approval', 'leave_request', 'leave_cancel'];
+// 대기건이 가리키는 연차 신청 원본: 올릴 때 찍어 둔 스냅샷 → 없으면 현재 신청 목록에서 찾는다.
+function pendingLeaveSource(it) {
+    const snap = it.original_snapshot;
+    if (snap && snap.employee_id) return snap;
+    const req = (state.management.leaveRequests || []).find(r => String(r.id) === String(it.entity_id));
+    return req || snap || {};
+}
+function pendingLeaveDates(it) {
+    const d = pendingLeaveSource(it).dates;
+    if (!Array.isArray(d) || !d.length) return '';
+    return d.map(x => (dayjs(x).isValid() ? dayjs(x).format('M/D') : x)).join(', ');
+}
+
 // 대상 직원명 해석: create 는 payload.employee_id, employee/leave_management update·delete 는 entity_id.
 function pendingTargetName(it, empMap) {
     if (it.payload && it.payload.employee_id && empMap[it.payload.employee_id]) return empMap[it.payload.employee_id];
     if ((it.entity_type === 'employee' || it.entity_type === 'leave_management') && empMap[it.entity_id]) return empMap[it.entity_id];
+    // 연차 결재·취소·삭제는 entity_id 가 신청 id 라 직원을 못 짚는다 — 신청 원본에서 신청자를 가져온다
+    if (LEAVE_ENTITY_TYPES.includes(it.entity_type)) {
+        const src = pendingLeaveSource(it);
+        return empMap[src.employee_id] || src.employee_name || '';
+    }
     // 초과근무 결재는 entity_id 가 기록 id 라 직원을 못 짚는다 — 스냅샷에서 가져온다
     if (it.entity_type === 'overtime_approval') {
         const snap = it.original_snapshot || {};
@@ -266,13 +286,17 @@ function renderTabPendingSection(tabId) {
         const time = dayjs(it.created_at).format('MM-DD HH:mm');
         const target = pendingTargetName(it, empMap);
         const summary = summarizeChange(it);
+        // 연차 건: 신청자 이름이 제목, 올린 매니저는 옆에 작게. 그 외: 올린 사람 → 대상.
+        const who = (LEAVE_ENTITY_TYPES.includes(it.entity_type) && target)
+            ? `${target}${target !== creator ? ` <span class="text-gray-400 font-normal text-xs">(${creator} 올림)</span>` : ''}`
+            : `${creator}${target ? ` <span class="text-gray-400">→</span> ${target}` : ''}`;
         const actCls = it.action === 'delete' ? 'bg-red-100 text-red-700'
             : it.action === 'create' ? 'bg-green-100 text-green-700' : 'bg-blue-100 text-blue-700';
         return `
             <div class="flex items-start gap-2 py-2 border-b border-yellow-200 last:border-b-0" data-pending-id="${it.id}">
                 <span class="px-1.5 py-0.5 rounded text-xs shrink-0 ${actCls}">${ACTION_LABEL[it.action] || it.action}</span>
                 <div class="flex-1 min-w-0">
-                    <div class="text-sm font-semibold">${creator}${target ? ` <span class="text-gray-400">→</span> ${target}` : ''} <span class="text-gray-400 font-normal text-xs ml-1">${time}</span></div>
+                    <div class="text-sm font-semibold">${who} <span class="text-gray-400 font-normal text-xs ml-1">${time}</span></div>
                     <div class="text-sm text-gray-700 whitespace-pre-wrap break-words">${summary}</div>
                 </div>
                 <div class="shrink-0 whitespace-nowrap">
@@ -673,10 +697,13 @@ function openReviewModal(items) {
         const creator = empMap[it.created_by] || `매니저 #${it.created_by}`;
         const time = dayjs(it.created_at).format('MM-DD HH:mm');
         const summary = summarizeChange(it);
+        const target = pendingTargetName(it, empMap);
+        const who = (LEAVE_ENTITY_TYPES.includes(it.entity_type) && target && target !== creator)
+            ? `${target}<br><span class="text-gray-400 font-normal">(${creator} 올림)</span>` : creator;
         return `
             <tr class="border-b hover:bg-gray-50">
                 <td class="p-2 text-xs">${time}</td>
-                <td class="p-2 text-xs font-semibold">${creator}</td>
+                <td class="p-2 text-xs font-semibold">${who}</td>
                 <td class="p-2 text-xs">${labelMap[it.entity_type] || it.entity_type}</td>
                 <td class="p-2 text-xs"><span class="px-2 py-0.5 rounded ${it.action === 'delete' ? 'bg-red-100 text-red-700' : it.action === 'create' ? 'bg-green-100 text-green-700' : 'bg-blue-100 text-blue-700'}">${actionMap[it.action] || it.action}</span></td>
                 <td class="p-2 text-xs">${it.entity_id ?? '신규'}</td>
@@ -763,9 +790,11 @@ function formatLeaveRequest(item) {
 // 매니저 [중간 승인]/[중간 반려] → admin 결재 대상(leave_approval).
 function formatLeaveApproval(item) {
     const p = item.payload || {};
-    if (p.decision === 'approved') return '연차신청 승인';
-    if (p.decision === 'rejected') return '연차신청 반려' + (p.reason ? ` · 사유: ${p.reason}` : '');
-    return '연차신청 결재';
+    const ds = pendingLeaveDates(item);
+    const tail = ds ? ` · ${ds}` : '';
+    if (p.decision === 'approved') return '연차신청 승인' + tail;
+    if (p.decision === 'rejected') return '연차신청 반려' + tail + (p.reason ? ` · 사유: ${p.reason}` : '');
+    return '연차신청 결재' + tail;
 }
 
 function summarizeChange(item) {

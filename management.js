@@ -1,8 +1,8 @@
-import { state, db, isVisibleIn } from './state.js?v=20261126a';
+import { state, db, isVisibleIn } from './state.js?v=20261207a';
 import { _, _all, show, hide } from './utils.js';
-import { getLeaveDetails, isLeaveInPeriod, getPartTimeHolidayLeaveDates } from './leave-utils.js?v=20261126a';
-import { deleteLeaveRequestSafe, stageChange, isStagingMode, shouldStage, notifyStaged, approvePendingChange, rejectPendingChange } from './staging.js?v=20261126a';
-import { DEFAULT_MANAGER_PERMS } from './employee-portal-final.js?v=20261126a';
+import { getLeaveDetails, isLeaveInPeriod, getPartTimeHolidayLeaveDates } from './leave-utils.js?v=20261207a';
+import { deleteLeaveRequestSafe, stageChange, isStagingMode, shouldStage, notifyStaged, approvePendingChange, rejectPendingChange } from './staging.js?v=20261207a';
+import { DEFAULT_MANAGER_PERMS } from './employee-portal-final.js?v=20261207a';
 
 // =========================================================================================
 // 전역 이벤트 핸들러 할당
