@@ -4,14 +4,14 @@
 // 사진은 docs 버킷(비공개) → 표시는 signed URL. 이행체크 첨부와 동일 패턴.
 // 삭제는 소프트 삭제(deleted_at) — 직원이 올린 원본 데이터라 실수 삭제도 복원 가능해야 한다.
 // 관리자가 휴지통에서 확인 후 "영구 삭제"해야만 완전히 사라진다 (purgeWelfarePost).
-import { state, db, isTestEmployee } from './state.js?v=20261207f';
+import { state, db, isTestEmployee } from './state.js?v=20261207g';
 import {
     loadWelfarePosts, loadDeletedWelfarePosts, createWelfarePost, updateWelfarePost,
     deleteWelfarePost, restoreWelfarePost, purgeWelfarePost,
     uploadPostPhoto, removeDocsFile, compressImage, currentYearMonth,
     loadFulfillmentForRecords, loadAllPendingFulfillment, upsertFulfillment,
     loadAllRecords, loadConfig, computeRemaining,
-} from './welfare.js?v=20261207f';
+} from './welfare.js?v=20261207g';
 
 // 작성 가능한 월 목록 — 지난 11개월 ~ 다음 달 (8월에 7월분·9월분 모두 입력 가능).
 // 기본 선택은 항상 이번 달.
@@ -551,7 +551,7 @@ export async function renderBoardAdminSection(pane) {
                     ) : ''}
                 </div>
                 <div class="font-semibold">${esc(p.title)}</div>
-                <div class="text-xs text-gray-400 mb-1">작성 ${dayjs(p.created_at).format('YYYY-MM-DD HH:mm')}</div>
+                <div class="text-xs text-gray-500 mb-1">올린 날 ${dayjs(p.created_at).format('YYYY-MM-DD HH:mm')}${dayjs(p.created_at).format('YYYY-MM') > p.year_month ? ' <span class="px-1 rounded bg-red-100 text-red-700 font-semibold">해당 월 지나서 올림</span>' : ''}</div>
                 ${p.body ? `<div class="text-sm text-gray-700" style="white-space:pre-wrap">${esc(p.body)}</div>` : ''}
                 ${p.link_url ? `<a href="${esc(p.link_url)}" target="_blank" rel="noopener" class="text-xs text-blue-600 underline break-all">${esc(p.link_url)}</a>` : ''}
                 ${photoGridHTML(p.photos, urlMap)}

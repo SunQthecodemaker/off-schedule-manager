@@ -1,6 +1,6 @@
-import { state, db } from './state.js?v=20261207f';
+import { state, db } from './state.js?v=20261207g';
 import { _, show, hide } from './utils.js';
-import { stageChange, isStagingMode, shouldStage, notifyStaged } from './staging.js?v=20261207f';
+import { stageChange, isStagingMode, shouldStage, notifyStaged } from './staging.js?v=20261207g';
 
 // =========================================================================================
 // 서류 검토 탭 (관리자용)

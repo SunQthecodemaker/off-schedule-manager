@@ -1,5 +1,5 @@
 // 진료비 복지 — 관리자/매니저 화면 (계산기 / 전체목록 / 이행체크 / 퇴사정산)
-import { state, db, isTestEmployee } from './state.js?v=20261207f';
+import { state, db, isTestEmployee } from './state.js?v=20261207g';
 import {
     loadConfig, loadActiveEmployees, loadAllRecords,
     loadFulfillmentByRecord, loadFulfillmentForRecords, loadAllPendingFulfillment,
@@ -8,11 +8,11 @@ import {
     createRecord, deleteRecord, upsertFulfillment, deleteFulfillment, moveFulfillment, processSettlement,
     uploadFulfillmentPhoto, removeDocsFile, docsSignedUrls, compressImage,
     loadWelfarePosts, loadPostCountsByEmpMonth, loadPostsByEmpMonth,
-} from './welfare.js?v=20261207f';
+} from './welfare.js?v=20261207g';
 import {
     generateConsentHTML, generateSettlementHTML, attachSignaturePad, printHTML,
-} from './welfare-consent.js?v=20261207f';
-import { renderBoardAdminSection } from './welfare-board.js?v=20261207f';
+} from './welfare-consent.js?v=20261207g';
+import { renderBoardAdminSection } from './welfare-board.js?v=20261207g';
 
 // 테스트 직원 노출 여부 — 관리자면 admin 토글, 매니저면 manager 토글 (연차·스케줄 탭과 동일 규칙).
 function welfareShowsTest() {
@@ -461,9 +461,13 @@ async function renderFulfillTab(pane) {
         const escT = v => String(v ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
         // 칸 안에 미션 제목을 바로 표기 (2줄까지, 넘치면 …). 본문은 마우스를 올리면 보이고, 칸을 누르면 전체가 열린다.
         const missionLine = posted
-            ? `<div style="font-size:10px;line-height:1.2;font-weight:400;text-align:left;padding:0 2px 9px;overflow:hidden;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;word-break:break-all">${escT(cellPosts.map(p => p.title).join(' / '))}</div>`
+            ? `<div style="font-size:10px;line-height:1.2;font-weight:400;text-align:left;padding:0 2px 9px;overflow:hidden;display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;word-break:break-all">${cellPosts.map(p => {
+                    // 올린 날짜(월/일). 해당 월이 지난 뒤에 올린 글은 빨간 글씨로 구분.
+                    const late = dayjs(p.created_at).format('YYYY-MM') > ym;
+                    return `<b style="${late ? 'color:#dc2626' : ''}">${dayjs(p.created_at).format('M/D')}${late ? ' 늦게' : ''}</b> ${escT(p.title)}`;
+                }).join(' / ')}</div>`
             : '';
-        const missionTip = cellPosts.map(p => `\n📸 ${p.title}${p.body ? ' — ' + String(p.body).replace(/\s+/g, ' ').slice(0, 120) : ''}`).join('');
+        const missionTip = cellPosts.map(p => `\n📸 [${dayjs(p.created_at).format('YYYY-MM-DD')} 올림${dayjs(p.created_at).format('YYYY-MM') > ym ? ' · 해당 월 지나서' : ''}] ${p.title}${p.body ? ' — ' + String(p.body).replace(/\s+/g, ' ').slice(0, 120) : ''}`).join('');
         const marks =
             (posted ? `<span style="position:absolute;left:1px;bottom:0;font-size:9px;line-height:1" title="직원 글 ${posted}건">📸</span>` : '')
           + (hasPhoto ? '<span style="position:absolute;right:1px;bottom:0;font-size:9px;line-height:1">📎</span>' : '');
@@ -502,7 +506,7 @@ async function renderFulfillTab(pane) {
             <span class="flex items-center gap-1"><span class="inline-block w-3 h-3 bg-yellow-50 border border-yellow-300 rounded-sm"></span>직원이 글 올림 (확인 필요)</span>
             <span class="flex items-center gap-1"><span class="inline-block w-3 h-3 bg-white border rounded-sm"></span>미이행·글 없음</span>
             <span class="flex items-center gap-1"><span class="inline-block w-3 h-3 bg-yellow-200 rounded-sm"></span>승인 대기</span>
-            <span>📸 직원 글 (칸 안 글씨 = 미션 제목, 마우스를 올리면 내용)</span>
+            <span>📸 직원 글 (칸 안 = 올린 날짜 + 미션 제목, <b style="color:#dc2626">빨간 날짜</b> = 해당 월 지나서 올림)</span>
             <span>📎 이행 첨부</span>
             <span class="text-gray-400">· 모든 달 클릭 가능 → 이행·메모·사진 편집</span>
         </div>
@@ -663,6 +667,7 @@ async function openCellPopover(pane, empId, ym) {
         const postsHTML = posts.length ? posts.map(p => `
             <div class="border rounded p-2 mb-1 bg-gray-50">
                 <div class="text-xs font-semibold">${esc(p.title)}</div>
+                <div class="text-xs text-gray-500">올린 날 ${dayjs(p.created_at).format('YYYY-MM-DD HH:mm')}${dayjs(p.created_at).format('YYYY-MM') > ym ? ' <span class="px-1 rounded bg-red-100 text-red-700 font-semibold">해당 월 지나서 올림</span>' : ''}</div>
                 ${p.body ? `<div class="text-xs text-gray-600 mt-1" style="white-space:pre-wrap;max-height:6em;overflow:auto">${esc(p.body)}</div>` : ''}
                 ${p.link_url ? `<a href="${esc(p.link_url)}" target="_blank" rel="noopener" class="text-xs text-blue-600 underline break-all">${esc(p.link_url)}</a>` : ''}
                 ${(p.photos || []).length ? `<div class="flex gap-1 flex-wrap mt-1">${(p.photos || []).map(ph => postUrlMap[ph]
