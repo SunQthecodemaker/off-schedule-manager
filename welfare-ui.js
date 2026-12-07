@@ -1,5 +1,5 @@
 // 진료비 복지 — 관리자/매니저 화면 (계산기 / 전체목록 / 이행체크 / 퇴사정산)
-import { state, db, isTestEmployee } from './state.js?v=20261207d';
+import { state, db, isTestEmployee } from './state.js?v=20261207e';
 import {
     loadConfig, loadActiveEmployees, loadAllRecords,
     loadFulfillmentByRecord, loadFulfillmentForRecords, loadAllPendingFulfillment,
@@ -7,12 +7,12 @@ import {
     fulfilledMonthCount, formatNum, signatureUrlOf,
     createRecord, deleteRecord, upsertFulfillment, deleteFulfillment, moveFulfillment, processSettlement,
     uploadFulfillmentPhoto, removeDocsFile, docsSignedUrls, compressImage,
-    loadWelfarePosts, loadPostCountsByEmpMonth,
-} from './welfare.js?v=20261207d';
+    loadWelfarePosts, loadPostCountsByEmpMonth, loadPostsByEmpMonth,
+} from './welfare.js?v=20261207e';
 import {
     generateConsentHTML, generateSettlementHTML, attachSignaturePad, printHTML,
-} from './welfare-consent.js?v=20261207d';
-import { renderBoardAdminSection } from './welfare-board.js?v=20261207d';
+} from './welfare-consent.js?v=20261207e';
+import { renderBoardAdminSection } from './welfare-board.js?v=20261207e';
 
 // 테스트 직원 노출 여부 — 관리자면 admin 토글, 매니저면 manager 토글 (연차·스케줄 탭과 동일 규칙).
 function welfareShowsTest() {
@@ -351,12 +351,12 @@ async function renderFulfillTab(pane) {
     pane.innerHTML = `<div class="text-center py-8 text-gray-400 text-sm">이행 현황 불러오는 중…</div>`;
 
     const recordIds = records.map(r => r.id);
-    let committed = {}, pending = {}, postCounts = {};
+    let committed = {}, pending = {}, postsByKey = {};
     try {
-        [committed, pending, postCounts] = await Promise.all([
+        [committed, pending, postsByKey] = await Promise.all([
             loadFulfillmentForRecords(recordIds),
             loadAllPendingFulfillment(),
-            loadPostCountsByEmpMonth(),
+            loadPostsByEmpMonth(),
         ]);
     } catch (e) {
         pane.innerHTML = `<div class="text-red-600 p-4">이행 데이터 로딩 실패: ${e.message}</div>`;
@@ -455,7 +455,14 @@ async function renderFulfillTab(pane) {
 
         // 이번 달·다음 달도 잠그지 않는다 — 모든 달이 클릭 가능 (사용자 지시).
         const ring = ym === curYm ? 'ring-2 ring-blue-400 ring-inset' : '';
-        const posted = postCounts[`${g.empId}_${ym}`] || 0;   // 직원이 그 달에 올린 미션 글 수
+        const cellPosts = postsByKey[`${g.empId}_${ym}`] || [];   // 직원이 그 달에 올린 미션 글
+        const posted = cellPosts.length;
+        const escT = v => String(v ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+        // 칸 안에 미션 제목을 바로 표기 (2줄까지, 넘치면 …). 본문은 마우스를 올리면 보이고, 칸을 누르면 전체가 열린다.
+        const missionLine = posted
+            ? `<div style="font-size:10px;line-height:1.2;font-weight:400;text-align:left;padding:0 3px 9px;overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;word-break:break-all">${escT(cellPosts.map(p => p.title).join(' / '))}</div>`
+            : '';
+        const missionTip = cellPosts.map(p => `\n📸 ${p.title}${p.body ? ' — ' + String(p.body).replace(/\s+/g, ' ').slice(0, 120) : ''}`).join('');
         const marks =
             (posted ? `<span style="position:absolute;left:1px;bottom:0;font-size:9px;line-height:1" title="직원 글 ${posted}건">📸</span>` : '')
           + (hasPhoto ? '<span style="position:absolute;right:1px;bottom:0;font-size:9px;line-height:1">📎</span>' : '');
@@ -473,9 +480,10 @@ async function renderFulfillTab(pane) {
             + (pendCnt > 0 ? ' · 승인 대기' : '')
             + (partDone ? ` · ${doneCnt}/${elig.length}건만 이행` : '')
             + (posted ? ` · 직원 글 ${posted}건 올림` : ' · 직원 글 없음')
-            + (hasPhoto ? ' · 이행 첨부 있음' : '');
-        return `<td style="width:44px;min-width:44px" class="border text-center cursor-pointer relative wf-grid-cell ${bg} ${ring}"
-                    data-emp="${g.empId}" data-ym="${ym}" title="${title}">${mark}${marks}</td>`;
+            + (hasPhoto ? ' · 이행 첨부 있음' : '')
+            + missionTip;
+        return `<td style="width:44px;min-width:44px;vertical-align:top" class="border text-center cursor-pointer relative wf-grid-cell ${bg} ${ring}"
+                    data-emp="${g.empId}" data-ym="${ym}" title="${escT(title)}"><div>${mark}</div>${missionLine}${marks}</td>`;
     };
 
     pane.innerHTML = `
@@ -493,7 +501,7 @@ async function renderFulfillTab(pane) {
             <span class="flex items-center gap-1"><span class="inline-block w-3 h-3 bg-yellow-50 border border-yellow-300 rounded-sm"></span>직원이 글 올림 (확인 필요)</span>
             <span class="flex items-center gap-1"><span class="inline-block w-3 h-3 bg-white border rounded-sm"></span>미이행·글 없음</span>
             <span class="flex items-center gap-1"><span class="inline-block w-3 h-3 bg-yellow-200 rounded-sm"></span>승인 대기</span>
-            <span>📸 직원 글</span>
+            <span>📸 직원 글 (칸 안 글씨 = 미션 제목, 마우스를 올리면 내용)</span>
             <span>📎 이행 첨부</span>
             <span class="text-gray-400">· 모든 달 클릭 가능 → 이행·메모·사진 편집</span>
         </div>
@@ -504,14 +512,14 @@ async function renderFulfillTab(pane) {
             ${anchorEnd !== curYm ? `<button id="wf-nav-now" class="px-2 py-1 rounded text-sm bg-blue-50 text-blue-600 hover:bg-blue-100">오늘</button>` : ''}
         </div>
         <div id="wf-grid-scroll" class="overflow-x-auto border rounded shadow-sm" style="max-width:100%">
-            <table class="text-xs w-full" style="border-collapse:collapse;table-layout:fixed;min-width:820px">
+            <table class="text-xs w-full" style="border-collapse:collapse;table-layout:fixed;min-width:980px">
                 <colgroup>
-                    <col style="width:16%">
-                    <col style="width:11%">
-                    <col style="width:10%">
-                    <col style="width:11%">
-                    <col style="width:11%">
-                    ${months.map(() => `<col style="width:${(41 / months.length).toFixed(3)}%">`).join('')}
+                    <col style="width:12%">
+                    <col style="width:9%">
+                    <col style="width:8%">
+                    <col style="width:7%">
+                    <col style="width:9%">
+                    ${months.map(() => `<col style="width:${(55 / months.length).toFixed(3)}%">`).join('')}
                 </colgroup>
                 <thead><tr class="bg-gray-100">
                     <th class="sticky left-0 z-10 bg-gray-100 border p-2 text-left">직원</th>

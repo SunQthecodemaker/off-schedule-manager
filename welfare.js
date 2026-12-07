@@ -1,6 +1,6 @@
 // 진료비 복지 — 데이터 + 계산 로직
 // Apps Script (code.gs) 1:1 포팅 + 잔액 계산을 "이행 인정 개월수" 기반으로 교체.
-import { state, db } from './state.js?v=20261207d';
+import { state, db } from './state.js?v=20261207e';
 
 // ============================================================
 // 1. 설정 / 직원 / 진료기록 로드
@@ -500,6 +500,18 @@ export async function loadDeletedWelfarePosts({ yearMonth = null } = {}) {
 
 // 직원·월별 글 개수 맵 — 관리자 이행 그리드에서 "직원이 올렸는지" 표기용.
 // 반환: { "<employee_id>_<YYYY-MM>": 글 수 }
+// 직원×월별 미션 글 내용(제목·본문·링크) — 이행체크 그리드 칸에 미션 내용을 바로 보여 주기 위함.
+// 반환: { "<employee_id>_<year_month>": [{ title, body, link_url }] } (오래된 글 먼저)
+export async function loadPostsByEmpMonth() {
+    const { data, error } = await db.from('welfare_posts')
+        .select('employee_id, year_month, title, body, link_url, created_at')
+        .is('deleted_at', null).order('created_at', { ascending: true });
+    if (error) { console.warn('[welfare] 미션 글 로드 실패:', error.message); return {}; }
+    const map = {};
+    (data || []).forEach(p => { (map[`${p.employee_id}_${p.year_month}`] ??= []).push(p); });
+    return map;
+}
+
 export async function loadPostCountsByEmpMonth() {
     const { data, error } = await db.from('welfare_posts').select('employee_id, year_month').is('deleted_at', null);
     if (error) { console.warn('[welfare] 미션 글 집계 실패:', error.message); return {}; }
