@@ -1,12 +1,13 @@
-import { state, db } from './state.js?v=20261207g';
+import { state, db } from './state.js?v=20261208a';
 import { _, show, hide, resizeGivenCanvas } from './utils.js';
-import { getLeaveDetails, isLeaveInPeriod } from './leave-utils.js?v=20261207g';
-import { renderScheduleManagement, computeDayGridSlots, hydrateScheduleRow } from './schedule.js?v=20261207g';
-import { getLeaveListHTML, getLeaveStatusHTML, getManagementHTML, getDepartmentManagementHTML, getLeaveManagementHTML, addLeaveStatusEventListeners } from './management.js?v=20261207g';
-import { renderDocumentReviewTab, renderTemplatesManagement } from './documents.js?v=20261207g';
-import { renderMyWelfareSection } from './employee-welfare.js?v=20261207g';
-import { renderMyBoardSection } from './welfare-board.js?v=20261207g';
-import { renderMyOvertimeSection } from './overtime.js?v=20261207g';
+import { getLeaveDetails, isLeaveInPeriod } from './leave-utils.js?v=20261208a';
+import { renderScheduleManagement, computeDayGridSlots, hydrateScheduleRow } from './schedule.js?v=20261208a';
+import { getLeaveListHTML, getLeaveStatusHTML, getManagementHTML, getDepartmentManagementHTML, getLeaveManagementHTML, addLeaveStatusEventListeners } from './management.js?v=20261208a';
+import { renderDocumentReviewTab, renderTemplatesManagement } from './documents.js?v=20261208a';
+import { renderMyWelfareSection } from './employee-welfare.js?v=20261208a';
+import { renderMyBoardSection } from './welfare-board.js?v=20261208a';
+import { renderMyOvertimeSection } from './overtime.js?v=20261208a';
+import { settleLeaveDocs } from './staging.js?v=20261208a';
 
 // =========================================================================================
 // 매니저 권한 시스템 (employees.manager_permissions jsonb)
@@ -1507,8 +1508,12 @@ function renderMyLeaveRequests(requests, cancelMap = {}) {
 
         // 연장분은 원 건에 매달린 같은 사건이므로 목록에서도 그렇게 보여준다.
         const isExtension = !!req.parent_request_id;
+        // 원 신청과 같은 순간에 만들어진 행이면 "함께 신청"(종일+반차), 아니면 "연장" — 표시용 구분.
+        const parentRow = isExtension ? (state.employee.myRequests || []).find(r => r.id === req.parent_request_id) : null;
+        const sameMoment = !!(parentRow && parentRow.created_at && req.created_at
+            && Math.abs(new Date(req.created_at).getTime() - new Date(parentRow.created_at).getTime()) <= 15000);
         const extLabel = isExtension
-            ? '<span class="text-[10px] bg-amber-100 text-amber-800 px-1.5 py-0.5 rounded mr-1 align-middle">↳ 연장</span>'
+            ? `<span class="text-[10px] bg-amber-100 text-amber-800 px-1.5 py-0.5 rounded mr-1 align-middle">${sameMoment ? '↳ 함께 신청' : '↳ 연장'}</span>`
             : '';
 
         // 연장 셀: 증빙 요청이 아직 미해결인 건(=진행 중인 급연차)에만 [기간 연장].
@@ -1571,6 +1576,8 @@ window.handleRequestCancel = async function (leaveId) {
             : { dates: [], status: 'cancelled' };
         const { error: updErr } = await db.from('leave_requests').update(updateData).eq('id', leaveId);
         if (updErr) { alert('취소 실패: ' + updErr.message); return; }
+        // 전부 취소됐으면 이 연차에 걸려 있던 서류 요청도 치운다(남으면 다음 연차 신청이 막힌다).
+        if (remaining.length === 0) await settleLeaveDocs(leaveId, 'rejected');
 
         // 매니저가 이미 staging 승인만 해둔 잔여행 정리 — 안 그러면 나중에
         // 원장이 그 leave_approval staging 을 승인할 때 취소된 연차가 되살아남.
@@ -2132,6 +2139,15 @@ export async function handleSubmitLeaveRequest() {
             }
             alert(`기간 연장 신청이 완료되었습니다. (${[...dates].sort().join(', ')})\n\n기존 연차와 같은 건으로 처리되며, 서류는 추가로 요구되지 않습니다.\n제출한 "${docReq ? docReq.type : '증빙 서류'}"가 연장된 기간까지 커버합니다.\n(원장 승인 전까지 다른 연차 신청은 계속 제한됩니다.)`);
         } else if (hasLateDates) {
+            // 종일·반차를 한 번에 신청하면 행이 여러 개로 나뉜다. 증빙 요청은 첫 행에 걸리므로
+            // 나머지 행을 첫 행에 매달아 "같은 건"임을 DB 에 적어 둔다(연장분과 같은 연결).
+            // → 어느 행을 승인·반려해도 서류가 한 건으로 같이 처리된다. 실패해도 신청 자체는 유효.
+            if (insertedRows && insertedRows.length > 1) {
+                const restIds = insertedRows.slice(1).map(r => r.id);
+                const { error: linkErr } = await db.from('leave_requests')
+                    .update({ parent_request_id: insertedRows[0].id }).in('id', restIds);
+                if (linkErr) console.warn('같은 건 연결 실패 (비치명적):', linkErr);
+            }
             // 신청기간(N일)이 지난 임박 날짜가 포함되어 있으면 서류 제출 요청 자동 생성
             const lateDateStr = lateDates.join(', ');
             await db.from('document_requests').insert({
@@ -2423,10 +2439,15 @@ async function handleDocumentSubmit() {
             throw new Error(`${error.message}`);
         }
 
+        // 요청이 아직 '미제출'일 때만 '제출됨'으로 바꾼다. 그 사이 원장이 연차를 승인하면서 방금 낸
+        // 서류까지 승인했다면(요청=승인) 다시 '제출됨'으로 되돌려 잠그지 않는다.
+        // 갱신이 실패해 요청이 '미제출'로 남아도, 승인 쪽에서 제출본을 보고 함께 닫는다(staging.js settleLeaveDocs).
         const { error: updateError } = await db
             .from('document_requests')
             .update({ status: 'submitted' })
-            .eq('id', requestId);
+            .eq('id', requestId)
+            .eq('status', 'pending');
+        if (updateError) console.warn('서류 요청 상태 갱신 실패 (제출 자체는 완료):', updateError);
 
         const badge = document.getElementById('doc-tab-badge');
         if (badge) {

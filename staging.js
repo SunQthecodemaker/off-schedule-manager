@@ -5,8 +5,8 @@
 // 수정·생성·삭제하면 즉시 DB 반영 대신 pending_changes 테이블에 임시저장된다.
 // 관리자가 [전체 승인] 또는 [개별 승인] 누르면 applyChange 가 실제 테이블에 반영.
 // =========================================================================================
-import { state, db } from './state.js?v=20261207g';
-import { dataUrlToBlob } from './welfare.js?v=20261207g';
+import { state, db } from './state.js?v=20261208a';
+import { dataUrlToBlob } from './welfare.js?v=20261208a';
 
 // ---------- 매니저 측: 임시저장 ----------
 
@@ -116,7 +116,7 @@ export async function approvePendingChange(id) {
         reviewed_at: new Date().toISOString()
     }).eq('id', id);
     if (updErr) return { ok: false, error: updErr.message };
-    return { ok: true, alreadyGone: applyResult.alreadyGone || false };
+    return { ok: true, alreadyGone: applyResult.alreadyGone || false, docWarn: applyResult.docWarn || null };
 }
 
 export async function rejectPendingChange(id, reason) {
@@ -270,6 +270,219 @@ async function applyLeaveManagement(action, id, payload) {
     return { ok: false, error: 'unknown action' };
 }
 
+// =========================================================================================
+// 연차 결재 ↔ 증빙 서류(임박 신청 사유서 등) 한 번에 정리
+// =========================================================================================
+
+// 이미 처리된 서류에 남아 있는 매니저 임시저장(서류 승인/반려) 행을 닫는다.
+// 닫지 않으면 서류는 끝났는데 「승인할 항목」에 계속 남는다 (2026-12-07 실측: 같은 서류에 2건).
+export async function consumeStagedDocRows(docIds, outcome = 'approved', reason = null, { throwOnError = false } = {}) {
+    const ids = (docIds || []).filter(v => v !== null && v !== undefined);
+    if (ids.length === 0) return;
+    const me = state.currentUser;
+    const upd = {
+        status: outcome === 'rejected' ? 'rejected' : 'approved',
+        reviewed_by: me?.id || null,
+        reviewed_at: new Date().toISOString()
+    };
+    if (outcome === 'rejected' && reason) upd.rejection_reason = reason;
+    const { error } = await db.from('pending_changes').update(upd)
+        .eq('entity_type', 'document').eq('status', 'pending').in('entity_id', ids);
+    if (error) {
+        console.warn('서류 임시저장 행 정리 실패:', error);
+        // 남은 행은 「승인할 항목」에서 한 번 더 승인하면 닫힌다(applyDocument 가 이미 끝난 서류는 알림만 정리).
+        if (throwOnError) throw new Error('「승인할 항목」의 서류 임시저장을 닫지 못했습니다 — 그 항목을 한 번 더 승인하면 정리됩니다. (' + error.message + ')');
+    }
+}
+
+// 제출된 서류 1건의 결과를 그 서류 요청(document_requests)에도 맞춘다.
+// approved → 요청도 approved / rejected → 요청을 pending 으로 되돌려 다시 내게 한다.
+export async function syncDocRequestStatus(doc, outcome, reason = null) {
+    if (!doc || !doc.related_issue_id) return;
+    // 요청이 아직 '제출·미승인'일 때만 바꾼다 — 이미 다른 경로로 닫힌 요청을 뒤늦게 뒤집지 않는다.
+    if (outcome === 'approved') {
+        // 직원 제출 때 요청 갱신이 빠져 '미제출'로 남아 있던 경우도 같이 닫는다(서류는 실제로 승인됐으므로).
+        await db.from('document_requests').update({ status: 'approved' })
+            .eq('id', doc.related_issue_id).in('status', ['pending', 'submitted']);
+    } else if (outcome === 'rejected') {
+        const { data: reqRow } = await db.from('document_requests')
+            .select('message').eq('id', doc.related_issue_id).maybeSingle();
+        await db.from('document_requests').update({
+            status: 'pending',
+            message: `${reqRow?.message || ''}\n\n[반려 사유: ${reason || '-'}]`
+        }).eq('id', doc.related_issue_id).eq('status', 'submitted');
+    }
+}
+
+// 같은 건으로 묶인 leave_requests 행들 = 원 신청 + 그에 매달린 행(parent_request_id).
+// 기간 연장분, 그리고 종일·반차를 한 번에 신청해 나뉜 행(신청 때 첫 행에 매단다)이 여기에 들어온다.
+// 시간이 가깝다는 식의 추정은 쓰지 않는다 — DB 에 적힌 연결만 본다.
+// 조회가 하나라도 실패하면 throw — 불완전한 묶음으로 서류를 승인/삭제하지 않기 위함.
+async function leaveGroupRows(leaveRequestId) {
+    const cols = 'id, parent_request_id, employee_id, status, created_at';
+    const { data: lr, error: e1 } = await db.from('leave_requests').select(cols).eq('id', leaveRequestId).maybeSingle();
+    if (e1) throw e1;
+    if (!lr) return [];
+    const rootId = lr.parent_request_id || lr.id;
+    const { data: rootRows, error: e2 } = await db.from('leave_requests').select(cols).eq('id', rootId);
+    if (e2) throw e2;
+    const { data: kids, error: e3 } = await db.from('leave_requests').select(cols).eq('parent_request_id', rootId);
+    if (e3) throw e3;
+    const byId = new Map();
+    [...(rootRows || []), ...(kids || []), lr].forEach(r => byId.set(r.id, r));
+    return [...byId.values()];
+}
+
+// 예전에 저장된 "종일+반차 함께 신청"은 행끼리 연결이 없다(지금은 신청 때 매단다). 그런 건에서
+// 서류가 걸린 행만 반려·취소됐다고 서류 요청을 지우면, 아직 살아 있는 나머지 행의 증빙이 사라진다.
+// 그래서 서류를 "치우는" 쪽에서만 보수적으로 확인한다: 같은 직원이 원 신청과 거의 같은 순간(±60초)에
+// 만든, 연결 안 된 살아 있는 신청이 있으면 묶음이 불확실하다고 보고 자동 정리를 하지 않는다(전과 같은 동작).
+// 이 추정은 지우기를 "막는" 데만 쓴다 — 승인·삭제를 일으키는 데는 쓰지 않는다.
+async function hasUnlinkedAliveSibling(group) {
+    const root = group.find(r => !r.parent_request_id) || group[0];
+    if (!root || !root.created_at || root.employee_id === null || root.employee_id === undefined) return false;
+    const t = new Date(root.created_at).getTime();
+    if (Number.isNaN(t)) return false;
+    const { data, error } = await db.from('leave_requests')
+        .select('id').eq('employee_id', root.employee_id).is('parent_request_id', null)
+        .in('status', ['pending', 'approved'])
+        .gte('created_at', new Date(t - 60000).toISOString())
+        .lte('created_at', new Date(t + 60000).toISOString());
+    if (error) throw error;
+    const inGroup = new Set(group.map(r => r.id));
+    return (data || []).some(r => !inGroup.has(r.id));
+}
+
+// 서류 요청을 자동으로 "치우는" 동작은 이 시각 이후에 만들어진 요청에만 적용한다.
+// 그 전에 만들어진 증빙은 신청 행끼리의 연결(같은 건 표시)이 없을 수 있어, 어느 신청의 증빙인지
+// 확실하지 않다 → 손대지 않고 예전처럼 둔다(원장이 서류 검토에서 직접 처리).
+const DOC_AUTOCLOSE_SINCE = '2026-12-08T00:00:00+09:00';
+function isAutoClosableDocRequest(r) {
+    if (!r || !r.created_at) return false;
+    const t = new Date(r.created_at).getTime();
+    return !Number.isNaN(t) && t >= new Date(DOC_AUTOCLOSE_SINCE).getTime();
+}
+
+// 더 받을 이유가 없어진 서류 요청을 치운다(연차 반려·취소·삭제). 이미 낸 서류는 반려로 남긴다.
+// 실패하면 throw.
+async function closeDocRequests(reqIds, note) {
+    let closed = 0;
+    for (const reqId of reqIds) {
+        const { data: docs, error: qErr } = await db.from('submitted_documents')
+            .select('id').eq('related_issue_id', reqId).eq('status', 'submitted');
+        if (qErr) throw qErr;
+        const docIds = (docs || []).map(d => d.id);
+        if (docIds.length > 0) {
+            const { error: uErr } = await db.from('submitted_documents')
+                .update({ status: 'rejected' }).in('id', docIds).eq('status', 'submitted');
+            if (uErr) throw uErr;
+            await consumeStagedDocRows(docIds, 'rejected', note);
+        }
+        // 요청 행을 지우면 제출 서류의 연결(related_issue_id)은 DB 가 비워 준다(ON DELETE SET NULL).
+        const { error: delErr } = await db.from('document_requests').delete()
+            .eq('id', reqId).in('status', ['pending', 'submitted']);
+        if (delErr) throw delErr;
+        closed++;
+    }
+    return closed;
+}
+
+// 서류 정리 실패를 화면에 알린다(연달아 여러 건이면 5초에 한 번만).
+let _lastDocWarnAt = 0;
+function notifyDocSettleFailed(decision, message) {
+    const now = Date.now();
+    if (now - _lastDocWarnAt < 5000) return;
+    _lastDocWarnAt = now;
+    const text = decision === 'approved'
+        ? `⚠️ 연차는 처리됐지만 걸려 있던 서류 승인에 실패했습니다.\n「서류 검토」에서 직접 승인해 주세요.\n(${message})`
+        : `⚠️ 연차는 처리됐지만 걸려 있던 서류 요청 정리에 실패했습니다.\n「서류 검토」에서 해당 요청을 취소해 주세요.\n(${message})`;
+    try { alert(text); } catch (_) { /* 화면 없는 환경 */ }
+}
+
+/**
+ * 연차 결재가 끝날 때 그 연차 건(원 신청 + 매달린 행)에 걸린 증빙 서류도 같이 정리한다.
+ * - approved: 제출된 서류는 승인, 서류 요청도 승인으로 닫는다. 아직 안 낸 요청은 그대로 둔다
+ *             (직원이 내면 서류 검토에 올라온다). 서류 확정 권한이 없는 매니저가 부르면 건드리지 않는다.
+ * - rejected: (반려·취소) 같은 건에 살아 있는 신청(대기/승인)이 더 없으면 서류 요청을 치워
+ *             직원이 다음 연차 신청에서 막히지 않게 한다. 이미 낸 서류는 반려로 남긴다.
+ * 여러 번 불러도 같은 결과가 된다(다시 누르면 남은 부분만 마저 처리).
+ * 실패해도 연차 결재 자체는 되돌리지 않는다 — 화면에 알리고 ok:false 를 돌려준다.
+ * @param {number} leaveRequestId
+ * @param {'approved'|'rejected'} decision
+ * @returns {Promise<{ok:boolean, approvedDocs:number, unsubmitted:number, closed:number, skipped?:string, error?:string}>}
+ */
+export async function settleLeaveDocs(leaveRequestId, decision) {
+    const out = { ok: true, approvedDocs: 0, unsubmitted: 0, closed: 0 };
+    try {
+        const group = await leaveGroupRows(leaveRequestId);
+        if (group.length === 0) return out;
+        const wanted = decision === 'approved' ? ['pending', 'submitted', 'approved'] : ['pending', 'submitted'];
+        const { data: reqs, error: reqErr } = await db.from('document_requests')
+            .select('id, status, created_at').in('leave_request_id', group.map(r => r.id)).in('status', wanted);
+        if (reqErr) throw reqErr;
+        if (!reqs || reqs.length === 0) return out;
+
+        if (decision === 'approved') {
+            // 서류 승인은 원장, 또는 서류 검토 [확정] 권한이 있는 매니저만.
+            if (state.userRole !== 'admin' && shouldStage('document_review')) {
+                return { ...out, skipped: 'no_document_permission' };
+            }
+            for (const r of reqs) {
+                // 상태와 무관하게 이 요청의 제출 서류를 모두 읽는다 — 앞선 시도가 중간에 끊겼어도
+                // (서류만 승인되고 요청·임시저장이 남은 경우) 남은 부분을 마저 맞추기 위함.
+                const { data: docs, error: qErr } = await db.from('submitted_documents')
+                    .select('id, status').eq('related_issue_id', r.id);
+                if (qErr) throw qErr;
+                // 요청은 '미제출'인데 제출본이 있는 경우(직원 제출 때 요청 갱신이 빠짐)도 제출된 것으로 본다.
+                const hasLiveDoc = (docs || []).some(d => d.status === 'submitted' || d.status === 'approved');
+                if (r.status === 'pending' && !hasLiveDoc) { out.unsubmitted++; continue; }
+                if (r.status === 'submitted' || r.status === 'pending') {
+                    const toApprove = (docs || []).filter(d => d.status === 'submitted').map(d => d.id);
+                    if (toApprove.length > 0) {
+                        const { error: dErr } = await db.from('submitted_documents')
+                            .update({ status: 'approved' }).in('id', toApprove).eq('status', 'submitted');
+                        if (dErr) throw dErr;
+                    }
+                    // 요청을 승인으로 닫기 전에 실제 상태를 다시 읽는다. 그 사이 다른 사람이 서류를
+                    // 반려했으면(제출본=반려) 요청을 승인으로 바꾸지 않는다 — 직원 잠금이 잘못 풀리지 않게.
+                    const { data: after, error: aErr } = await db.from('submitted_documents')
+                        .select('id, status').eq('related_issue_id', r.id);
+                    if (aErr) throw aErr;
+                    const approvedIds = (after || []).filter(d => d.status === 'approved').map(d => d.id);
+                    if (approvedIds.length === 0) { out.unsubmitted++; continue; }
+                    const { error: rErr } = await db.from('document_requests')
+                        .update({ status: 'approved' }).eq('id', r.id).in('status', ['pending', 'submitted']);
+                    if (rErr) throw rErr;
+                    await consumeStagedDocRows(approvedIds, 'approved', null, { throwOnError: true });
+                    out.approvedDocs += approvedIds.length;
+                } else {
+                    // 이미 승인으로 닫힌 요청 — 앞선 시도에서 임시저장 닫기만 실패했을 수 있으니 다시 닫는다(멱등).
+                    const approvedIds = (docs || []).filter(d => d.status === 'approved').map(d => d.id);
+                    await consumeStagedDocRows(approvedIds, 'approved', null, { throwOnError: true });
+                }
+            }
+            return out;
+        }
+
+        if (decision === 'rejected') {
+            // 묶음 상태를 방금 읽었으므로(결재 반영 뒤) 그걸로 판정한다. 살아 있는 신청이 있으면 서류는 그대로.
+            const alive = group.filter(r => r.status === 'pending' || r.status === 'approved');
+            if (alive.length > 0) return out;
+            if (await hasUnlinkedAliveSibling(group)) return { ...out, skipped: 'uncertain_group' };
+            const closable = reqs.filter(isAutoClosableDocRequest);
+            if (closable.length === 0) return { ...out, skipped: 'legacy_request' };
+            out.closed = await closeDocRequests(closable.map(r => r.id), '연차 반려·취소로 함께 종료');
+            return out;
+        }
+        return out;
+    } catch (e) {
+        console.warn('연차-서류 동시 정리 실패:', e);
+        const message = e?.message || String(e);
+        notifyDocSettleFailed(decision, message);
+        return { ...out, ok: false, error: message };
+    }
+}
+
 // 매니저의 [중간 승인]/[중간 반려] 의사를 관리자가 staging 승인 시 처리.
 // approved 면 middle + final 동시 도장 (관리자가 본 것 자체가 최종 승인) + schedules 휴무 동기화.
 // rejected 면 middle/final 모두 rejected + rejection_reason 저장.
@@ -309,7 +522,9 @@ async function applyLeaveApproval(action, id, payload, reviewerId) {
         } catch (e) {
             console.warn('schedules 동기화 실패 (비치명적):', e);
         }
-        return { ok: true };
+        // 이 연차에 걸린 증빙 서류(임박 신청 사유서 등)도 같이 승인 — 따로 서류 검토를 또 하지 않게.
+        const docRes = await settleLeaveDocs(id, 'approved');
+        return { ok: true, docWarn: docRes.ok ? null : (docRes.error || '서류 처리 실패') };
     }
 
     if (decision === 'rejected') {
@@ -320,7 +535,9 @@ async function applyLeaveApproval(action, id, payload, reviewerId) {
         };
         if (reason) updateData.rejection_reason = reason;
         const { error } = await db.from('leave_requests').update(updateData).eq('id', id);
-        return error ? { ok: false, error: error.message } : { ok: true };
+        if (error) return { ok: false, error: error.message };
+        await settleLeaveDocs(id, 'rejected');
+        return { ok: true };
     }
 
     return { ok: false, error: `unknown decision: ${decision}` };
@@ -329,14 +546,68 @@ async function applyLeaveApproval(action, id, payload, reviewerId) {
 // 연차 삭제 공통: 이 연차를 가리키는 결재 서류(document_requests.leave_request_id)가 있으면
 // 외래키 제약(document_requests_leave_request_id_fkey)에 걸리므로 먼저 연결을 끊고(실패하면 서류를 삭제) 지운다.
 export async function deleteLeaveRequestSafe(id) {
-    await db.from('document_requests').update({ leave_request_id: null }).eq('leave_request_id', id);
-    // 정책(RLS)으로 update 가 0행이어도 오류가 안 나므로, 아직 남은 연결이 있으면 그 서류를 삭제한다.
-    const { data: left } = await db.from('document_requests').select('id').eq('leave_request_id', id);
-    if (left && left.length > 0) {
-        const { error: delDocErr } = await db.from('document_requests').delete().eq('leave_request_id', id);
-        if (delDocErr) return { error: delDocErr };
+    // ── 지우기 전에 읽어 둔다 (읽기에 실패하면 아무것도 건드리지 않고 중단) ──
+    let linkedReqIds = [];   // 이 연차를 가리키는 서류 요청 전부(상태 무관) — 삭제 실패 시 연결 복구용
+    let openReqIds = [];     // 그중 미해결(미제출·제출) — 삭제 성공 뒤 정리 대상
+    let othersAlive = true;
+    try {
+        // 이미 지워진 연차면 할 일이 없다 — 성공으로 돌려준다(오래된 삭제 요청이 계속 실패로 남지 않게).
+        const { data: self, error: sErr } = await db.from('leave_requests').select('id').eq('id', id).maybeSingle();
+        if (sErr) throw sErr;
+        if (!self) return { error: null, data: [], alreadyGone: true };
+        // 같은 건으로 매달린 신청(연장·함께 신청)이 있으면 원 신청은 지울 수 없다(DB 연결 제약).
+        // 서류 연결을 끊기 전에 미리 막는다.
+        const { data: kids, error: kErr } = await db.from('leave_requests')
+            .select('id').eq('parent_request_id', id).limit(1);
+        if (kErr) throw kErr;
+        if (kids && kids.length > 0) {
+            return { error: new Error('이 신청에 같은 건으로 묶인 신청(기간 연장·함께 신청)이 있습니다. 묶인 신청을 먼저 삭제해 주세요.') };
+        }
+        const { data: linked, error: lErr } = await db.from('document_requests')
+            .select('id, status, created_at').eq('leave_request_id', id);
+        if (lErr) throw lErr;
+        linkedReqIds = (linked || []).map(r => r.id);
+        openReqIds = (linked || [])
+            .filter(r => (r.status === 'pending' || r.status === 'submitted') && isAutoClosableDocRequest(r))
+            .map(r => r.id);
+        if (openReqIds.length > 0) {
+            const group = await leaveGroupRows(id);
+            othersAlive = group.some(r => r.id !== id && (r.status === 'pending' || r.status === 'approved'))
+                || await hasUnlinkedAliveSibling(group);
+        }
+    } catch (e) {
+        return { error: e };
     }
-    return await db.from('leave_requests').delete().eq('id', id);
+
+    // ── 서류 연결을 끊고 연차를 지운다 (연결이 남아 있으면 DB 가 삭제를 거부한다) ──
+    if (linkedReqIds.length > 0) {
+        const { error: unlinkErr } = await db.from('document_requests')
+            .update({ leave_request_id: null }).in('id', linkedReqIds);
+        if (unlinkErr) return { error: unlinkErr };
+    }
+    const res = await db.from('leave_requests').delete().eq('id', id).select('id');
+    const deleted = !res.error && Array.isArray(res.data) && res.data.length > 0;
+    if (!deleted) {
+        // 삭제가 거부됐거나 0행이면(권한·다른 연결 등) 끊었던 서류 연결을 되돌린다.
+        if (linkedReqIds.length > 0) {
+            const { error: relinkErr } = await db.from('document_requests')
+                .update({ leave_request_id: id }).in('id', linkedReqIds);
+            if (relinkErr) console.warn('서류 연결 복구 실패:', relinkErr);
+        }
+        return { error: res.error || new Error('연차가 삭제되지 않았습니다(권한 또는 이미 삭제됨).') };
+    }
+
+    // ── 연차가 실제로 지워진 뒤에만: 같은 건에 남은 신청이 없으면 주인 없는 서류 요청을 치운다 ──
+    // (남겨 두면 직원의 다음 연차 신청이 계속 막힌다.)
+    if (openReqIds.length > 0 && !othersAlive) {
+        try {
+            await closeDocRequests(openReqIds, '연차 삭제로 함께 종료');
+        } catch (e) {
+            console.warn('연차 삭제 뒤 서류 요청 정리 실패:', e);
+            notifyDocSettleFailed('rejected', e?.message || String(e));
+        }
+    }
+    return { error: null, data: res.data };
 }
 
 // 매니저의 단일 연차 신청 CRUD (우클릭 삭제·취소·수동등록 등 leave_approval 외 경로).
@@ -400,7 +671,10 @@ async function applyLeaveCancel(id, payload) {
         : { dates: [], status: 'cancelled' };        // 전체 취소 — soft cancel
 
     const { error } = await db.from('leave_requests').update(updateData).eq('id', id);
-    return error ? { ok: false, error: error.message } : { ok: true };
+    if (error) return { ok: false, error: error.message };
+    // 전체 취소면 그 연차에 걸린 서류 요청도 치운다(남겨 두면 직원이 다음 신청에서 막힌다).
+    if (remaining.length === 0) await settleLeaveDocs(id, 'rejected');
+    return { ok: true };
 }
 
 async function applyDocumentRequest(action, id, payload) {
@@ -422,8 +696,37 @@ async function applyDocumentRequest(action, id, payload) {
 async function applyDocument(action, id, payload) {
     // payload: { status: 'approved'|'rejected', rejection_reason?, ... }
     if (action === 'update') {
-        const { error } = await db.from('submitted_documents').update(payload).eq('id', id);
-        return error ? { ok: false, error: error.message } : { ok: true };
+        // rejection_reason 은 서류 요청 쪽 메시지에 남긴다(직접 반려 경로와 동일). 제출 서류에는 상태만.
+        const { rejection_reason: rejReason, ...docPayload } = payload || {};
+        // 이미 승인/반려가 끝난 서류에 남아 있던 오래된 임시저장이면 상태를 덮어쓰지 않고 알림만 정리한다.
+        const { data: cur, error: curErr } = await db.from('submitted_documents')
+            .select('id, status').eq('id', id).maybeSingle();
+        if (curErr) return { ok: false, error: curErr.message };
+        if (!cur || cur.status !== 'submitted') {
+            await consumeStagedDocRows([id], 'approved');
+            return { ok: true, alreadyGone: true };
+        }
+        const { data: changed, error } = await db.from('submitted_documents')
+            .update(docPayload).eq('id', id).eq('status', 'submitted').select('id');
+        if (error) return { ok: false, error: error.message };
+        if (!changed || changed.length === 0) {   // 그 사이 다른 경로로 처리됨 → 알림만 정리
+            await consumeStagedDocRows([id], 'approved');
+            return { ok: true, alreadyGone: true };
+        }
+        // 같은 서류에 겹쳐 올라온 다른 임시저장도 함께 닫는다(뒤늦게 눌러 상태가 뒤집히지 않게).
+        await consumeStagedDocRows([id], docPayload.status === 'rejected' ? 'rejected' : 'approved', rejReason || null);
+        // 서류 요청(document_requests)도 같이 맞춘다 — 빠지면 서류는 승인됐는데 요청이 '제출·미승인'으로
+        // 남아 직원의 다음 연차 신청이 계속 막힌다.
+        if (docPayload.status === 'approved' || docPayload.status === 'rejected') {
+            try {
+                const { data: doc } = await db.from('submitted_documents')
+                    .select('id, related_issue_id').eq('id', id).maybeSingle();
+                await syncDocRequestStatus(doc, docPayload.status, rejReason || null);
+            } catch (e) {
+                console.warn('서류 요청 상태 맞춤 실패 (비치명적):', e);
+            }
+        }
+        return { ok: true };
     }
     return { ok: false, error: 'document only supports update' };
 }

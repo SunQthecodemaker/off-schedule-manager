@@ -1,6 +1,6 @@
-import { state, db } from './state.js?v=20261207g';
+import { state, db } from './state.js?v=20261208a';
 import { _, show, hide } from './utils.js';
-import { stageChange, isStagingMode, shouldStage, notifyStaged } from './staging.js?v=20261207g';
+import { stageChange, isStagingMode, shouldStage, notifyStaged, consumeStagedDocRows, syncDocRequestStatus } from './staging.js?v=20261208a';
 
 // =========================================================================================
 // 서류 검토 탭 (관리자용)
@@ -327,10 +327,18 @@ async function handleCreateRequest(e) {
 // 서류 승인/반려
 // =========================================================================================
 
+// 이 서류에 매니저 임시저장(승인/반려)이 이미 올라가 있는지 — 같은 서류로 두 번 올리지 않게.
+async function hasStagedDocDecision(docId) {
+    const { data } = await db.from('pending_changes').select('id')
+        .eq('entity_type', 'document').eq('entity_id', docId).eq('status', 'pending').limit(1);
+    return !!(data && data.length > 0);
+}
+
 window.approveDocument = async function(docId) {
     if (!confirm('이 서류를 승인하시겠습니까?')) return;
 
     if (shouldStage('document_review')) {
+        if (await hasStagedDocDecision(docId)) return alert('이 서류는 이미 임시저장되어 관리자 승인을 기다리고 있습니다.');
         const original = state.management.submittedDocs.find(d => d.id === docId) || null;
         const r = await stageChange('document', docId, 'update', { status: 'approved' }, original);
         if (!r.ok) return alert('임시저장 실패: ' + r.error);
@@ -339,18 +347,23 @@ window.approveDocument = async function(docId) {
     }
 
     try {
-        const { error: docError } = await db.from('submitted_documents')
+        // 아직 '검토 대기'인 서류만 바꾼다 — 그 사이 다른 경로(연차 승인 등)로 처리됐으면 덮어쓰지 않는다.
+        const { data: changed, error: docError } = await db.from('submitted_documents')
             .update({ status: 'approved' })
-            .eq('id', docId);
+            .eq('id', docId).eq('status', 'submitted').select('id');
 
         if (docError) throw docError;
+        if (!changed || changed.length === 0) {
+            await consumeStagedDocRows([docId], 'approved');
+            alert('이미 처리된 서류입니다. 목록을 새로 불러옵니다.');
+            await window.loadAndRenderManagement();
+            return;
+        }
 
         const doc = state.management.submittedDocs.find(d => d.id === docId);
-        if (doc && doc.related_issue_id) {
-            await db.from('document_requests')
-                .update({ status: 'approved' })
-                .eq('id', doc.related_issue_id);
-        }
+        await syncDocRequestStatus(doc, 'approved');
+        // 매니저가 이 서류에 올려 둔 임시저장이 있으면 같이 닫는다(「승인할 항목」에 남지 않게).
+        await consumeStagedDocRows([docId], 'approved');
 
         alert('서류가 승인되었습니다.');
         await window.loadAndRenderManagement();
@@ -365,6 +378,7 @@ window.rejectDocument = async function(docId) {
     if (!feedback) return;
 
     if (shouldStage('document_review')) {
+        if (await hasStagedDocDecision(docId)) return alert('이 서류는 이미 임시저장되어 관리자 승인을 기다리고 있습니다.');
         const original = state.management.submittedDocs.find(d => d.id === docId) || null;
         const r = await stageChange('document', docId, 'update', { status: 'rejected', rejection_reason: feedback }, original);
         if (!r.ok) return alert('임시저장 실패: ' + r.error);
@@ -373,21 +387,22 @@ window.rejectDocument = async function(docId) {
     }
 
     try {
-        const { error: docError } = await db.from('submitted_documents')
+        const { data: changed, error: docError } = await db.from('submitted_documents')
             .update({ status: 'rejected' })
-            .eq('id', docId);
+            .eq('id', docId).eq('status', 'submitted').select('id');
 
         if (docError) throw docError;
+        if (!changed || changed.length === 0) {
+            await consumeStagedDocRows([docId], 'approved');
+            alert('이미 처리된 서류입니다. 목록을 새로 불러옵니다.');
+            await window.loadAndRenderManagement();
+            return;
+        }
 
         const doc = state.management.submittedDocs.find(d => d.id === docId);
-        if (doc && doc.related_issue_id) {
-            await db.from('document_requests')
-                .update({
-                    status: 'pending',
-                    message: `${doc.message || ''}\n\n[반려 사유: ${feedback}]`
-                })
-                .eq('id', doc.related_issue_id);
-        }
+        // 서류 요청을 '제출 대기'로 되돌리고 반려 사유를 요청 안내문 뒤에 붙인다(기존 안내문 유지).
+        await syncDocRequestStatus(doc, 'rejected', feedback);
+        await consumeStagedDocRows([docId], 'rejected', feedback);
 
         alert('서류가 반려되었습니다.');
         await window.loadAndRenderManagement();

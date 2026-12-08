@@ -1,8 +1,8 @@
-import { state, db, isVisibleIn } from './state.js?v=20261207g';
+import { state, db, isVisibleIn } from './state.js?v=20261208a';
 import { _, _all, show, hide } from './utils.js';
-import { getLeaveDetails, isLeaveInPeriod, getPartTimeHolidayLeaveDates } from './leave-utils.js?v=20261207g';
-import { deleteLeaveRequestSafe, stageChange, isStagingMode, shouldStage, notifyStaged, approvePendingChange, rejectPendingChange } from './staging.js?v=20261207g';
-import { DEFAULT_MANAGER_PERMS } from './employee-portal-final.js?v=20261207g';
+import { getLeaveDetails, isLeaveInPeriod, getPartTimeHolidayLeaveDates } from './leave-utils.js?v=20261208a';
+import { deleteLeaveRequestSafe, stageChange, isStagingMode, shouldStage, notifyStaged, approvePendingChange, rejectPendingChange, settleLeaveDocs } from './staging.js?v=20261208a';
+import { DEFAULT_MANAGER_PERMS } from './employee-portal-final.js?v=20261208a';
 
 // =========================================================================================
 // 전역 이벤트 핸들러 할당
@@ -1114,13 +1114,18 @@ export function buildLeaveMonthSectionsHTML(currentMonth, readOnly = false) {
             : '';
         // 급연차 기간 연장분 — 새 건이 아니라 원 건의 연속임을 목록에서도 드러낸다.
         // (증빙 서류도 원 건 요청 하나를 공유한다 — leave.md 2026-08-25 참조)
+        // 매달린 행이 원 신청과 같은 순간에 만들어졌으면 "함께 신청"(종일+반차), 아니면 "연장". 표시용 구분일 뿐
+        // 처리(승인·서류)는 둘 다 같은 건으로 동일하다.
+        const parentRow = req.parent_request_id ? leaveRequests.find(r => r.id === req.parent_request_id) : null;
+        const sameMoment = !!(parentRow && parentRow.created_at && req.created_at
+            && Math.abs(new Date(req.created_at).getTime() - new Date(parentRow.created_at).getTime()) <= 15000);
         const extBadge = req.parent_request_id
-            ? `<span class="text-[10px] bg-amber-100 text-amber-800 px-1.5 py-0.5 rounded ml-1 align-middle" title="원 신청 #${req.parent_request_id} 의 기간 연장 — 같은 건">↳연장</span>`
+            ? `<span class="text-[10px] bg-amber-100 text-amber-800 px-1.5 py-0.5 rounded ml-1 align-middle" title="원 신청 #${req.parent_request_id} 과 같은 건">${sameMoment ? '↳함께 신청' : '↳연장'}</span>`
             : '';
         return `<tr class="border-b hover:bg-gray-50 leave-row${req.parent_request_id ? ' bg-amber-50/40' : ''}" data-status="${finalStatus}" data-middle="${middleStatus}" data-employee-id="${req.employee_id}" data-parent="${req.parent_request_id || ''}" data-dates='${JSON.stringify(req.dates || [])}'>
             ${checkboxCell}
             <td class="py-1 px-2 text-sm whitespace-nowrap overflow-hidden text-ellipsis">${employeeName}${extBadge}</td>
-            <td class="py-1 px-2 text-sm break-words">${datesText}${req.created_at ? ` <span class="text-[10px] text-gray-400">${dayjs(req.created_at).format('HH:mm')}</span>` : ''}</td>
+            <td class="py-1 px-2 text-sm break-words">${datesText}${req.created_at ? ` <span class="text-[10px] text-gray-400">${dayjs(req.created_at).format('HH:mm')}</span>` : ''}${finalStatus === 'pending' ? leaveDocBadgeHTML(req) : ''}</td>
             <td class="py-1 px-2 text-sm text-center">${dateCount}일</td>
             <td class="py-1 px-2 text-sm text-center">
                 <div class="text-xs">
@@ -1467,18 +1472,19 @@ window.toggleAllLeaveSelection = function (checked) {
 // 일괄 최종 승인 helper (handleFinalApproval 의 confirm 우회 + finalizeApproval 공통 경로)
 // finalizeApproval 가 매니저 staging 승인 소비 + 매니저='승인'/'생략' 도장을 일관 처리.
 async function bulkApproveLeavesHelper(ids) {
-    let success = 0, fail = 0;
+    let success = 0, fail = 0, docFail = 0;
     for (const id of ids) {
         try {
             const r = await finalizeApproval(id);
             if (!r.ok) throw new Error(r.error);
+            if (r.docWarn) docFail++;
             success++;
         } catch (e) {
             console.error('일괄 승인 실패:', id, e);
             fail++;
         }
     }
-    return { success, fail };
+    return { success, fail, docFail };
 }
 
 // 연차 신청 일괄 승인 (admin) — scope: 'selected' | 'all'
@@ -1496,8 +1502,9 @@ window.bulkApproveLeaves = async function (scope) {
         return;
     }
     if (!confirm(`${ids.length}건을 일괄 최종 승인합니다. 계속할까요?`)) return;
-    const { success, fail } = await bulkApproveLeavesHelper(ids);
-    alert(`승인 완료: ${success}건` + (fail > 0 ? ` / 실패: ${fail}건` : ''));
+    const { success, fail, docFail } = await bulkApproveLeavesHelper(ids);
+    alert(`승인 완료: ${success}건` + (fail > 0 ? ` / 실패: ${fail}건` : '')
+        + (docFail > 0 ? `\n(그중 ${docFail}건은 걸려 있던 서류 승인에 실패 — 「서류 검토」에서 직접 승인 필요)` : ''));
     await refreshAfterLeaveDecision();
 };
 
@@ -1914,6 +1921,8 @@ window.handleMiddleApproval = async function (requestId, status) {
             .eq('id', requestId);
 
         if (error) throw error;
+        // 반려면 이 연차에 걸린 서류 요청도 정리 — 남겨 두면 직원의 다음 연차 신청이 막힌다.
+        if (status === 'rejected') await settleLeaveDocs(requestId, 'rejected');
 
         alert(status === 'approved' ? '중간 승인이 완료되었습니다.' : '반려되었습니다.');
         await window.loadAndRenderManagement();
@@ -1963,6 +1972,39 @@ window.handleCancelReject = async function (changeId) {
     }
 };
 
+// 그 연차 건(연장분이면 원 신청)에 걸린 증빙 서류 요청과 제출 서류 — 목록 표시·승인 확인창 공통.
+// 돌려주는 값: null(걸린 서류 없음) 또는 { req, doc, state: 'submitted'|'pending' }
+//   submitted = 직원이 냈고 아직 승인 전 / pending = 아직 안 냄
+function leaveDocInfo(req) {
+    if (!req) return null;
+    // 같은 건 = 원 신청 + 그에 매달린 행(parent_request_id). staging.js leaveGroupRows 와 같은 기준.
+    const rootId = req.parent_request_id || req.id;
+    const groupIds = new Set([rootId, req.id]);
+    (state.management.leaveRequests || []).forEach(r => { if (r.parent_request_id === rootId) groupIds.add(r.id); });
+    const docReq = (state.management.documentRequests || []).find(
+        r => groupIds.has(r.leave_request_id) && (r.status === 'pending' || r.status === 'submitted')
+    );
+    if (!docReq) return null;
+    const doc = (state.management.submittedDocs || []).find(
+        d => d.related_issue_id === docReq.id && d.status === 'submitted'
+    ) || null;
+    return { req: docReq, doc, state: docReq.status === 'submitted' ? 'submitted' : 'pending' };
+}
+
+// 연차 목록 한 줄에 붙는 서류 표시 — 승인 전에 서류를 열어 볼 수 있게 한다.
+function leaveDocBadgeHTML(req) {
+    const info = leaveDocInfo(req);
+    if (!info) return '';
+    const name = info.req.type || '서류';
+    if (info.state === 'submitted') {
+        const viewBtn = info.doc
+            ? ` <button onclick="window.viewDocument(${info.doc.id})" class="underline text-blue-700 hover:text-blue-900">보기</button>`
+            : '';
+        return `<div class="text-[11px] text-blue-700 mt-0.5 whitespace-nowrap" title="연차를 승인하면 이 서류도 함께 승인됩니다">📎 ${name} 제출됨${viewBtn}</div>`;
+    }
+    return `<div class="text-[11px] text-orange-600 mt-0.5 whitespace-nowrap" title="직원이 아직 서류를 내지 않았습니다">⚠ ${name} 미제출</div>`;
+}
+
 // 특정 신청에 걸린 매니저 1차 승인(staging) 행 — overlay/소비 판정 공통.
 function getStagedApproval(requestId) {
     return (state.management.pendingApprovals || [])
@@ -1993,7 +2035,10 @@ async function finalizeApproval(requestId) {
     const { error } = await db.from('leave_requests').update(updateData).eq('id', requestId);
     if (error) return { ok: false, error: error.message };
     await syncLeaveToSchedules(requestId);
-    return { ok: true };
+    // 이 연차에 걸린 증빙 서류(임박 신청 사유서 등)도 같이 승인 — 서류 검토를 따로 또 하지 않게.
+    // (매니저 임시저장 경로는 approvePendingChange → applyLeaveApproval 안에서 같은 처리를 한다.)
+    const docRes = await settleLeaveDocs(requestId, 'approved');
+    return { ok: true, docWarn: docRes.ok ? null : (docRes.error || '서류 처리 실패') };
 }
 
 // 연차 승인/반려 후 목록 + 상단 알람 배너 + 대시보드 "승인 대기" 카드 일괄 동기화.
@@ -2033,6 +2078,8 @@ window.handleFinalApproval = async function (requestId, status) {
             const stagedRow = (state.management.pendingApprovals || [])
                 .find(p => p.entity_id === requestId);
             if (stagedRow) await rejectPendingChange(stagedRow.id, reason);
+            // 이 연차에 걸린 서류 요청도 정리 — 남겨 두면 직원의 다음 연차 신청이 막힌다.
+            await settleLeaveDocs(requestId, 'rejected');
             alert('반려되었습니다.');
             await refreshAfterLeaveDecision();
         } catch (error) {
@@ -2052,18 +2099,29 @@ window.handleFinalApproval = async function (requestId, status) {
         : '⚠️ 이 신청은 아직 매니저 승인 전입니다.\n매니저 승인을 생략하고 바로 최종 확정하시겠습니까?';
     if (chainIds.length > 1) {
         const allDates = chain.flatMap(r => r.dates || []).sort();
-        confirmMsg = `이 건에는 기간 연장 신청이 묶여 있습니다.\n\n대상: ${allDates.join(', ')} (${chainIds.length}건)\n\n같은 건이므로 함께 승인합니다. 진행하시겠습니까?`;
+        confirmMsg = `이 건에는 같은 건으로 묶인 신청(기간 연장·함께 신청한 반차 등)이 있습니다.\n\n대상: ${allDates.join(', ')} (${chainIds.length}건)\n\n같은 건이므로 함께 승인합니다. 진행하시겠습니까?`;
+    }
+    // 이 건에 걸린 증빙 서류(임박 신청 사유서 등) — 연차 승인과 한 번에 처리된다.
+    const docInfo = leaveDocInfo(reqObj);
+    if (docInfo && docInfo.state === 'submitted') {
+        confirmMsg += `\n\n📎 제출된 "${docInfo.req.type || '서류'}"도 함께 승인됩니다.\n(내용은 목록의 [보기]로 먼저 확인할 수 있습니다.)`;
+    } else if (docInfo) {
+        confirmMsg += `\n\n⚠️ "${docInfo.req.type || '서류'}"가 아직 제출되지 않았습니다.\n연차만 승인되고, 서류는 직원이 제출하면 서류 검토에 올라옵니다.`;
     }
     if (!confirm(confirmMsg)) return;
 
     try {
+        let docWarn = null;
         for (const id of chainIds) {
             const r = await finalizeApproval(id);
             if (!r.ok) throw new Error(r.error);
+            if (r.docWarn) docWarn = r.docWarn;
         }
-        alert(chainIds.length > 1
+        // 서류 처리 실패는 settleLeaveDocs 가 따로 알린다 — 여기서는 성공했을 때만 덧붙인다.
+        const docDone = (!docWarn && docInfo && docInfo.state === 'submitted') ? '\n제출된 서류도 함께 승인했습니다.' : '';
+        alert((chainIds.length > 1
             ? `연장 포함 ${chainIds.length}건을 함께 최종 승인했습니다.`
-            : (managerApproved ? '최종 승인이 완료되었습니다.' : '매니저 승인을 생략하고 최종 확정했습니다.'));
+            : (managerApproved ? '최종 승인이 완료되었습니다.' : '매니저 승인을 생략하고 최종 확정했습니다.')) + docDone);
         await refreshAfterLeaveDecision();
     } catch (error) {
         console.error('최종 승인 처리 오류:', error);
@@ -2135,6 +2193,10 @@ window.handleLeaveApproval = async function (requestId, status) {
         // 승인 시 schedules 테이블 동기화
         if (status === 'approved') {
             await syncLeaveToSchedules(requestId);
+        }
+        // 걸린 증빙 서류도 같이 정리 (승인 → 서류 승인 / 반려 → 서류 요청 정리)
+        if (status === 'approved' || status === 'rejected') {
+            await settleLeaveDocs(requestId, status);
         }
 
         alert(status === 'approved' ? '승인되었습니다.' : '반려되었습니다.');
@@ -3850,6 +3912,7 @@ export async function cancelManualLeave(employeeId, date) {
             }).eq('id', targetLeave.id);
 
             if (error) throw error;
+            await settleLeaveDocs(targetLeave.id, 'rejected');
             alert('연차가 반려 처리되었습니다.');
         } catch (err) {
             console.error('연차 반려 실패:', err);
