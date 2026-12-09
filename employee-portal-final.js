@@ -1,13 +1,13 @@
-import { state, db } from './state.js?v=20261208a';
+import { state, db } from './state.js?v=20261209a';
 import { _, show, hide, resizeGivenCanvas } from './utils.js';
-import { getLeaveDetails, isLeaveInPeriod } from './leave-utils.js?v=20261208a';
-import { renderScheduleManagement, computeDayGridSlots, hydrateScheduleRow } from './schedule.js?v=20261208a';
-import { getLeaveListHTML, getLeaveStatusHTML, getManagementHTML, getDepartmentManagementHTML, getLeaveManagementHTML, addLeaveStatusEventListeners } from './management.js?v=20261208a';
-import { renderDocumentReviewTab, renderTemplatesManagement } from './documents.js?v=20261208a';
-import { renderMyWelfareSection } from './employee-welfare.js?v=20261208a';
-import { renderMyBoardSection } from './welfare-board.js?v=20261208a';
-import { renderMyOvertimeSection } from './overtime.js?v=20261208a';
-import { settleLeaveDocs } from './staging.js?v=20261208a';
+import { getLeaveDetails, isLeaveInPeriod } from './leave-utils.js?v=20261209a';
+import { renderScheduleManagement, computeDayGridSlots, hydrateScheduleRow } from './schedule.js?v=20261209a';
+import { getLeaveListHTML, getLeaveStatusHTML, getManagementHTML, getDepartmentManagementHTML, getLeaveManagementHTML, addLeaveStatusEventListeners } from './management.js?v=20261209a';
+import { renderDocumentReviewTab, renderTemplatesManagement } from './documents.js?v=20261209a';
+import { renderMyWelfareSection } from './employee-welfare.js?v=20261209a';
+import { renderMyBoardSection } from './welfare-board.js?v=20261209a';
+import { renderMyOvertimeSection } from './overtime.js?v=20261209a';
+import { settleLeaveDocs } from './staging.js?v=20261209a';
 
 // =========================================================================================
 // 매니저 권한 시스템 (employees.manager_permissions jsonb)
@@ -2103,6 +2103,10 @@ export async function handleSubmitLeaveRequest() {
                 status: 'pending',
                 leave_type: 'full',
                 parent_request_id: parentId,
+                // 신청기간이 지난 임박 신청 = 사유서(증빙)를 확인해야 승인된다. 서류 요청 행과 별도로 연차 행에 적어 둔다
+                // (요청이 만들어지지 못했거나 지워져도 승인 관문이 건너뛰지 않게 — staging.js checkLeaveDocGate).
+                late_doc_required: (!ext && hasLateDates) ? true : null,
+                late_doc_spec: (!ext && hasLateDates) ? { type: lateDocName, requires_attachment: !!lateDocNeedsFile } : null,
                 created_at: new Date().toISOString()
             });
         }
@@ -2117,6 +2121,10 @@ export async function handleSubmitLeaveRequest() {
                 status: 'pending',
                 leave_type: leaveTypes[d],
                 parent_request_id: parentId,
+                // 신청기간이 지난 임박 신청 = 사유서(증빙)를 확인해야 승인된다. 서류 요청 행과 별도로 연차 행에 적어 둔다
+                // (요청이 만들어지지 못했거나 지워져도 승인 관문이 건너뛰지 않게 — staging.js checkLeaveDocGate).
+                late_doc_required: (!ext && hasLateDates) ? true : null,
+                late_doc_spec: (!ext && hasLateDates) ? { type: lateDocName, requires_attachment: !!lateDocNeedsFile } : null,
                 created_at: new Date().toISOString()
             });
         }
@@ -2150,7 +2158,7 @@ export async function handleSubmitLeaveRequest() {
             }
             // 신청기간(N일)이 지난 임박 날짜가 포함되어 있으면 서류 제출 요청 자동 생성
             const lateDateStr = lateDates.join(', ');
-            await db.from('document_requests').insert({
+            const { error: docReqErr } = await db.from('document_requests').insert({
                 employee_id: state.currentUser.id,
                 document_name: state.currentUser.name,
                 type: lateDocName,
@@ -2163,6 +2171,12 @@ export async function handleSubmitLeaveRequest() {
                 leave_request_id: insertedRows?.[0]?.id || null,
                 created_at: new Date().toISOString()
             });
+            // 서류 요청을 못 만들었어도 연차 신청은 들어갔다. 연차 행의 '사유서 필요' 표시가 있어서
+            // 승인 때 요청이 다시 만들어진다 — 직원에게는 그 사실만 알린다.
+            if (docReqErr) {
+                console.error('서류 제출 요청 생성 실패:', docReqErr);
+                alert('연차 신청은 접수됐지만 서류 제출 요청을 만드는 데 실패했습니다.\n잠시 뒤 "서류 제출" 탭에 요청이 보이지 않으면 관리자에게 알려 주세요.');
+            }
             const howTo = lateDocNeedsFile
                 ? `"서류 제출" 탭에서 ${lateDocName} 파일(사진/PDF)을 첨부해 제출해주세요.
 (사유 내용만으로는 제출되지 않으며, 원장 승인 전까지 추가 연차 신청이 제한됩니다.)`

@@ -1,6 +1,6 @@
-import { state, db } from './state.js?v=20261208a';
+import { state, db } from './state.js?v=20261209a';
 import { _, show, hide } from './utils.js';
-import { stageChange, isStagingMode, shouldStage, notifyStaged, consumeStagedDocRows, syncDocRequestStatus } from './staging.js?v=20261208a';
+import { stageChange, isStagingMode, shouldStage, notifyStaged, consumeStagedDocRows, syncDocRequestStatus, leaveLinkedDocRequestBlock, requiredAttachmentBlock } from './staging.js?v=20261209a';
 
 // =========================================================================================
 // 서류 검토 탭 (관리자용)
@@ -335,6 +335,9 @@ async function hasStagedDocDecision(docId) {
 }
 
 window.approveDocument = async function(docId) {
+    // 첨부가 필수인 서류에 첨부가 없으면 승인할 수 없다(임시저장으로도 올리지 않는다).
+    const attachBlocked = await requiredAttachmentBlock(docId);
+    if (attachBlocked) return alert(attachBlocked);
     if (!confirm('이 서류를 승인하시겠습니까?')) return;
 
     if (shouldStage('document_review')) {
@@ -413,6 +416,9 @@ window.rejectDocument = async function(docId) {
 };
 
 window.cancelDocumentRequest = async function(requestId) {
+    // 승인 대기 중인 연차에 걸린 사유서 요청은 취소할 수 없다(취소하면 사유서 없이 연차를 승인하는 길이 된다).
+    const blocked = await leaveLinkedDocRequestBlock(requestId);
+    if (blocked) return alert(blocked);
     if (!confirm('이 요청을 취소하시겠습니까?')) return;
 
     if (shouldStage('document_review')) {
@@ -465,6 +471,76 @@ window.retryDocumentAttachment = async function(docId) {
     if (!doc || !area) return;
     const attachmentUrl = await resolveAttachmentUrl(doc.attachment_url);
     area.outerHTML = buildAttachmentHtml(doc, attachmentUrl);
+};
+
+// 연차 승인 전에 사유서(증빙)를 확인하는 창. 걸린 제출 서류를 모두 보여 주고,
+// [확인 버튼]을 눌러야만 onConfirm 이 실행된다(= 사유서를 보지 않고는 연차 승인이 안 된다).
+// opts: { title, note, confirmLabel, onConfirm: async () => void, rejectLabel?, onReject? }
+window.openLeaveDocsReview = async function(docsOrIds, opts = {}) {
+    // 서류 객체(방금 DB 에서 읽은 것)를 받는다. id 로 주면 화면에 불러와 둔 목록에서 찾는다.
+    const docs = (docsOrIds || [])
+        .map(x => (x && typeof x === 'object') ? x : state.management.submittedDocs.find(d => d.id === x))
+        .filter(Boolean);
+    if (docs.length === 0 || docs.length !== (docsOrIds || []).length) {
+        alert('서류를 찾을 수 없습니다. 목록을 새로 불러온 뒤 다시 시도해 주세요.');
+        return;
+    }
+    const blocks = [];
+    let attachmentFailed = false;   // 첨부를 못 불러오면 내용을 다 본 것이 아니므로 승인 버튼을 막는다
+    for (const doc of docs) {
+        const content = doc.submission_data?.text || doc.text || '내용 없음';
+        const attachmentUrl = await resolveAttachmentUrl(doc.attachment_url);
+        if (doc.attachment_url && !attachmentUrl) attachmentFailed = true;
+        const attachmentHtml = doc.attachment_url && !attachmentUrl
+            ? '<div class="mb-4 text-red-600 text-sm">첨부파일을 불러올 수 없습니다. 창을 닫고 다시 [승인]을 눌러 주세요.</div>'
+            : buildAttachmentHtml(doc, attachmentUrl);
+        blocks.push(`
+            <div class="bg-white border-2 border-gray-800 p-6 mb-4">
+                <div class="text-center mb-6">
+                    <h1 class="text-2xl font-bold mb-2">${doc.template_name || '서류'}</h1>
+                    <div class="text-xs text-gray-600">제출자: ${doc.employee_name}</div>
+                    <div class="text-xs text-gray-600">제출일시: ${dayjs(doc.created_at).format('YYYY-MM-DD HH:mm')}</div>
+                </div>
+                ${attachmentHtml}
+                <div class="mb-4 whitespace-pre-wrap border p-4 rounded" style="line-height: 1.8;">${content}</div>
+                ${doc.signature ? `<div class="text-right"><img src="${doc.signature}" alt="서명" class="inline-block border-2 border-gray-800" style="width: 180px; height: 90px;"></div>` : ''}
+            </div>`);
+    }
+    document.getElementById('leave-docs-review-modal')?.remove();
+    document.body.insertAdjacentHTML('beforeend', `
+        <div class="modal-overlay" id="leave-docs-review-modal">
+            <div class="modal-content-lg" style="max-height: 90vh; overflow-y: auto;">
+                <div class="flex justify-between items-center border-b pb-3 mb-4">
+                    <h2 class="text-2xl font-bold">${opts.title || '사유서 확인'}</h2>
+                    <button id="ldr-close-x" class="text-3xl">&times;</button>
+                </div>
+                ${opts.note ? `<div class="mb-4 p-3 bg-amber-50 border border-amber-200 rounded text-sm whitespace-pre-wrap">${opts.note}</div>` : ''}
+                ${blocks.join('')}
+                <div class="flex justify-end gap-2 pt-4 mt-4 border-t">
+                    <button id="ldr-close" class="px-6 py-2 bg-gray-300 rounded hover:bg-gray-400">닫기</button>
+                    ${opts.rejectLabel ? `<button id="ldr-reject" class="px-6 py-2 bg-red-500 text-white rounded hover:bg-red-600">${opts.rejectLabel}</button>` : ''}
+                    ${attachmentFailed
+                        ? '<button id="ldr-confirm-blocked" disabled class="px-6 py-2 bg-gray-200 text-gray-500 font-bold rounded cursor-not-allowed" title="첨부파일을 불러오지 못해 승인할 수 없습니다">첨부를 불러오지 못해 승인 불가</button>'
+                        : `<button id="ldr-confirm" class="px-6 py-2 bg-green-600 text-white font-bold rounded hover:bg-green-700">${opts.confirmLabel || '확인'}</button>`}
+                </div>
+            </div>
+        </div>`);
+    const close = () => document.getElementById('leave-docs-review-modal')?.remove();
+    _('#ldr-close-x')?.addEventListener('click', close);
+    _('#ldr-close')?.addEventListener('click', close);
+    _('#ldr-reject')?.addEventListener('click', async () => {
+        close();
+        if (typeof opts.onReject === 'function') await opts.onReject();
+    });
+    _('#ldr-confirm')?.addEventListener('click', async () => {
+        const btn = _('#ldr-confirm');
+        if (btn) { btn.disabled = true; btn.textContent = '처리 중…'; }
+        try {
+            if (typeof opts.onConfirm === 'function') await opts.onConfirm();
+        } finally {
+            close();
+        }
+    });
 };
 
 window.viewDocument = async function(docId) {
