@@ -5,8 +5,8 @@
 // 수정·생성·삭제하면 즉시 DB 반영 대신 pending_changes 테이블에 임시저장된다.
 // 관리자가 [전체 승인] 또는 [개별 승인] 누르면 applyChange 가 실제 테이블에 반영.
 // =========================================================================================
-import { state, db } from './state.js?v=20261209a';
-import { dataUrlToBlob } from './welfare.js?v=20261209a';
+import { state, db } from './state.js?v=20261210a';
+import { dataUrlToBlob } from './welfare.js?v=20261210a';
 
 // ---------- 매니저 측: 임시저장 ----------
 
@@ -23,6 +23,18 @@ export async function stageChange(entityType, entityId, action, payload, origina
     const me = state.currentUser;
     if (!me?.id) return { ok: false, error: '로그인 정보 없음' };
 
+    // 결재형(한 건에 결정 하나) 대기건은 같은 건에 하나만 둔다 — 버튼이 두 번 눌려 같은 승인 요청이
+    // 두 줄 올라가면, 원장이 하나를 처리해도 나머지가 "내가 승인할 항목" 에 계속 남는다(2026-12 용윤지 1/2 건).
+    if (DECISION_ENTITY_TYPES.includes(entityType) && entityId != null) {
+        // 같은 내용(같은 결정)일 때만 앞 요청 결과를 같이 쓴다 — 승인 직후 반려처럼 결정이 다르면 따로 처리.
+        const key = `${entityType}:${entityId}:${action}:${stableJson(payload)}`;
+        // 같은 화면에서 거의 동시에 두 번 눌린 경우: 먼저 가는 요청이 끝날 때까지 기다렸다가 같은 결과를 돌려준다.
+        if (_decisionInFlight.has(key)) return await _decisionInFlight.get(key);
+        const p = stageDecision(entityType, entityId, action, payload, originalSnapshot, me);
+        _decisionInFlight.set(key, p);
+        try { return await p; } finally { _decisionInFlight.delete(key); }
+    }
+
     const { error } = await db.from('pending_changes').insert({
         entity_type: entityType,
         entity_id: entityId,
@@ -33,6 +45,74 @@ export async function stageChange(entityType, entityId, action, payload, origina
         status: 'pending'
     });
 
+    if (error) {
+        console.error('staging 실패:', error);
+        return { ok: false, error: error.message };
+    }
+    return { ok: true };
+}
+
+// 한 건(연차 신청·초과근무 기록)에 결정(승인/반려) 하나만 갖는 대기건 종류
+const DECISION_ENTITY_TYPES = ['leave_approval', 'overtime_approval'];
+const _decisionInFlight = new Map();
+function stableJson(v) {
+    if (Array.isArray(v)) return `[${v.map(stableJson).join(',')}]`;
+    if (v && typeof v === 'object') {
+        return `{${Object.keys(v).sort().filter(k => v[k] !== undefined).map(k => `${JSON.stringify(k)}:${stableJson(v[k])}`).join(',')}}`;
+    }
+    return JSON.stringify(v ?? null);
+}
+
+// 결재형 대기건 올리기: 같은 건에 대기 중인 것이 있으면
+// - 결정이 같으면 새로 만들지 않는다(중복 클릭)
+// - 결정이 바뀌었으면(승인→반려 등) 그 줄을 새 결정으로 바꾼다
+// 같은 건에 이미 여러 줄이 쌓여 있으면(이 수정 전 데이터) 첫 줄만 남기고 나머지는 정리한다.
+async function stageDecision(entityType, entityId, action, payload, originalSnapshot, me) {
+    const { data: existing, error: selErr } = await db.from('pending_changes')
+        .select('id, action, payload')
+        .eq('entity_type', entityType).eq('entity_id', entityId).eq('status', 'pending')
+        .order('created_at', { ascending: true });
+    if (selErr) {
+        console.error('staging 중복 확인 실패:', selErr);
+        return { ok: false, error: selErr.message };
+    }
+
+    if (existing && existing.length > 0) {
+        const [keep, ...extras] = existing;
+        if (extras.length) {
+            // 그사이 원장이 처리한 줄은 건드리지 않게 대기 중인 것만 지운다.
+            const { error: delErr } = await db.from('pending_changes').delete()
+                .in('id', extras.map(r => r.id)).eq('status', 'pending');
+            if (delErr) console.warn('겹친 대기건 정리 실패(비치명적):', delErr);
+        }
+        // DB(jsonb)에서 읽은 값은 키 순서가 바뀌어 오므로 키를 정렬해 비교한다.
+        const same = keep.action === action && stableJson(keep.payload) === stableJson(payload);
+        if (same) return { ok: true, duplicate: true };
+        const { data: upd, error: updErr } = await db.from('pending_changes').update({
+            action,
+            payload,
+            original_snapshot: originalSnapshot,
+            created_by: me.id,
+            created_at: new Date().toISOString()
+        }).eq('id', keep.id).eq('status', 'pending').select('id');
+        if (updErr) {
+            console.error('staging 갱신 실패:', updErr);
+            return { ok: false, error: updErr.message };
+        }
+        // 바꾸려던 줄을 그사이 원장이 처리했으면 바꾸지 않고 알린다(이미 결재된 건).
+        if (!upd || upd.length === 0) return { ok: false, error: '그사이 원장이 이미 처리한 건입니다. 화면을 새로고침해 주세요.' };
+        return { ok: true, replaced: true };
+    }
+
+    const { error } = await db.from('pending_changes').insert({
+        entity_type: entityType,
+        entity_id: entityId,
+        action,
+        payload,
+        original_snapshot: originalSnapshot,
+        created_by: me.id,
+        status: 'pending'
+    });
     if (error) {
         console.error('staging 실패:', error);
         return { ok: false, error: error.message };
@@ -110,24 +190,43 @@ export async function approvePendingChange(id) {
     if (!applyResult.ok) return applyResult;
 
     const me = state.currentUser;
-    const { error: updErr } = await db.from('pending_changes').update({
+    const reviewed = {
         status: 'approved',
         reviewed_by: me?.id || null,
         reviewed_at: new Date().toISOString()
-    }).eq('id', id);
+    };
+    const { error: updErr } = await db.from('pending_changes').update(reviewed).eq('id', id);
     if (updErr) return { ok: false, error: updErr.message };
+    // 결재형(한 건에 결정 하나): 같은 건에 겹쳐 올라온 대기건이 남아 있으면 같이 처리된 것으로 닫는다.
+    // 안 그러면 하나를 승인해도 나머지가 "내가 승인할 항목" 에 계속 남는다.
+    if (DECISION_ENTITY_TYPES.includes(rows.entity_type) && rows.entity_id != null) {
+        const { error: dupErr } = await db.from('pending_changes').update(reviewed)
+            .eq('entity_type', rows.entity_type).eq('entity_id', rows.entity_id)
+            .eq('status', 'pending').neq('id', id);
+        if (dupErr) console.warn('겹친 대기건 정리 실패(비치명적):', dupErr);
+    }
     return { ok: true, alreadyGone: applyResult.alreadyGone || false, docWarn: applyResult.docWarn || null };
 }
 
 export async function rejectPendingChange(id, reason) {
     const me = state.currentUser;
-    const { error } = await db.from('pending_changes').update({
+    const reviewed = {
         status: 'rejected',
         rejection_reason: reason || null,
         reviewed_by: me?.id || null,
         reviewed_at: new Date().toISOString()
-    }).eq('id', id);
+    };
+    const { data: rejRows, error } = await db.from('pending_changes').update(reviewed)
+        .eq('id', id).select('entity_type, entity_id');
     if (error) return { ok: false, error: error.message };
+    // 결재형: 같은 건에 겹쳐 올라온 대기건도 같이 반려 처리(승인 쪽과 같은 이유).
+    const row = rejRows && rejRows[0];
+    if (row && DECISION_ENTITY_TYPES.includes(row.entity_type) && row.entity_id != null) {
+        const { error: dupErr } = await db.from('pending_changes').update(reviewed)
+            .eq('entity_type', row.entity_type).eq('entity_id', row.entity_id)
+            .eq('status', 'pending').neq('id', id);
+        if (dupErr) console.warn('겹친 대기건 정리 실패(비치명적):', dupErr);
+    }
     return { ok: true };
 }
 

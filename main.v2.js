@@ -1,13 +1,13 @@
-import { state, db } from './state.js?v=20261209a';
+import { state, db } from './state.js?v=20261210a';
 import { _, _all, show, hide } from './utils.js';
-import { renderScheduleManagement } from './schedule.js?v=20261209a';
-import { assignManagementEventHandlers, getManagementHTML, getDepartmentManagementHTML, getLeaveListHTML, getLeaveManagementHTML, handleBulkRegister, getLeaveStatusHTML, addLeaveStatusEventListeners, formatLeaveChange, reconcileHolidayLeaves } from './management.js?v=20261209a';
-import { renderDocumentReviewTab, renderTemplatesManagement } from './documents.js?v=20261209a';
-import { renderEmployeePortal, getManagerPerm } from './employee-portal-final.js?v=20261209a';
-import { renderMobileAdminPortal } from './mobile-admin.js?v=20261209a';
-import { loadPendingChanges, approvePendingChange, rejectPendingChange, approveAllPending, rejectAllPending } from './staging.js?v=20261209a';
-import { renderWelfareTab } from './welfare-ui.js?v=20261209a';
-import { renderOvertimeTab } from './overtime.js?v=20261209a';
+import { renderScheduleManagement } from './schedule.js?v=20261210a';
+import { assignManagementEventHandlers, getManagementHTML, getDepartmentManagementHTML, getLeaveListHTML, getLeaveManagementHTML, handleBulkRegister, getLeaveStatusHTML, addLeaveStatusEventListeners, formatLeaveChange, reconcileHolidayLeaves } from './management.js?v=20261210a';
+import { renderDocumentReviewTab, renderTemplatesManagement } from './documents.js?v=20261210a';
+import { renderEmployeePortal, getManagerPerm } from './employee-portal-final.js?v=20261210a';
+import { renderMobileAdminPortal } from './mobile-admin.js?v=20261210a';
+import { loadPendingChanges, approvePendingChange, rejectPendingChange, approveAllPending, rejectAllPending } from './staging.js?v=20261210a';
+import { renderWelfareTab } from './welfare-ui.js?v=20261210a';
+import { renderOvertimeTab } from './overtime.js?v=20261210a';
 
 // Safely initialize dayjs plugins
 if (window.dayjs_plugin_isSameOrAfter) {
